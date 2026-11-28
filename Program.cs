@@ -1,5 +1,6 @@
 using System;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Net.Http;
 using System.Runtime.InteropServices;
@@ -21,27 +22,28 @@ namespace SmartLight
     public class LightContext : ApplicationContext
     {
         private NotifyIcon _trayIcon;
-        private string _url = "http://192.168.1.11/light.sh";
+        private System.Windows.Forms.Timer _syncTimer;
+        private string _url := "http://192.168.1.11/light.sh";
         private string _currentState = "UNKNOWN";
         private HttpClient _http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(500) };
         
-        // 更新配置文件名，避免旧配置干扰
         private string _configPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config_v2.ini");
         private MessageWindow _msgWindow;
         private const int HOTKEY_ID = 1;
         
-        // 【核心修改】默认快捷键改为 Ctrl + F12
-        // Ctrl 对应 0x0002，F12 对应 0x7B
-        private uint _modifiers = 0x0002; 
-        private uint _vk = 0x7B; 
+        private uint _modifiers = 0x0002; // Ctrl
+        private uint _vk = 0x7B; // F12
 
         [DllImport("user32.dll")] private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
         [DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+        [DllImport("user32.dll", CharSet = CharSet.Auto)] private static extern bool DestroyIcon(IntPtr handle);
 
         public LightContext()
         {
+            // 启动时默认显示关灯状态的动态图标
             _trayIcon = new NotifyIcon
             {
+                Icon = CreateBulbIcon(false),
                 Visible = true,
                 Text = "智能灯：正在同步...",
                 ContextMenuStrip = new ContextMenuStrip()
@@ -58,10 +60,74 @@ namespace SmartLight
             RegisterCurrentHotkey();
 
             _ = SyncStatusAsync();
-            var timer = new Timer { Interval = 3000 };
-            timer.Tick += async (s, e) => await SyncStatusAsync();
-            timer.Start();
+            _syncTimer = new System.Windows.Forms.Timer { Interval = 3000 };
+            _syncTimer.Tick += async (s, e) => await SyncStatusAsync();
+            _syncTimer.Start();
         }
+
+        // ================= 动态绘制图标 =================
+        private Icon CreateBulbIcon(bool isOn)
+        {
+            int size = 64;
+            Bitmap bmp = new Bitmap(size, size);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+
+                // 定义颜色
+                Color glowColor = isOn ? Color.FromArgb(150, 255, 210, 0) : Color.FromArgb(60, 150, 150, 150);
+                Color coreColor = isOn ? Color.FromArgb(255, 255, 240, 100) : Color.FromArgb(255, 120, 120, 120);
+                Color baseColor = Color.FromArgb(255, 60, 60, 60);
+                Color highlightColor = isOn ? Color.FromArgb(200, 255, 255, 255) : Color.FromArgb(100, 180, 180, 180);
+
+                // 1. 绘制光晕 (使用径向渐变模拟高斯模糊)
+                using (GraphicsPath path = new GraphicsPath())
+                {
+                    path.AddEllipse(2, 2, size - 4, size - 4);
+                    using (PathGradientBrush brush = new PathGradientBrush(path))
+                    {
+                        brush.CenterColor = glowColor;
+                        brush.SurroundColors = new[] { Color.Transparent };
+                        g.FillPath(brush, path);
+                    }
+                }
+
+                // 2. 绘制灯泡玻璃主体
+                using (SolidBrush brush = new SolidBrush(coreColor))
+                {
+                    g.FillEllipse(brush, 18, 8, 28, 28); // 圆头
+                    Point[] neckPoints = {
+                        new Point(21, 30), new Point(43, 30),
+                        new Point(38, 45), new Point(26, 45)
+                    };
+                    g.FillPolygon(brush, neckPoints); // 颈部
+                }
+
+                // 3. 绘制高光
+                using (SolidBrush brush = new SolidBrush(highlightColor))
+                {
+                    g.FillEllipse(brush, 23, 13, 8, 8);
+                }
+
+                // 4. 绘制金属底座
+                using (SolidBrush brush = new SolidBrush(baseColor))
+                {
+                    g.FillRectangle(brush, 25, 45, 14, 4);
+                    g.FillRectangle(brush, 27, 50, 10, 4);
+                    g.FillRectangle(brush, 29, 55, 6, 3);
+                }
+            }
+
+            // 将 Bitmap 转换为 Icon，并释放句柄防止内存泄漏
+            IntPtr hIcon = bmp.GetHicon();
+            Icon icon = Icon.FromHandle(hIcon);
+            Icon clonedIcon = (Icon)icon.Clone();
+            DestroyIcon(hIcon); // 关键：必须释放，否则会内存泄漏
+            bmp.Dispose();
+            return clonedIcon;
+        }
+        // =================================================
 
         #region 快捷键配置与注册
         private void LoadConfig()
@@ -96,39 +162,40 @@ namespace SmartLight
             bool success = RegisterHotKey(_msgWindow.Handle, HOTKEY_ID, _modifiers, _vk);
             if (!success)
             {
-                MessageBox.Show("快捷键注册失败，可能已被其他软件占用！\n请右键托盘图标重新设置。", "警告", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("默认快捷键被占用！\n请右键托盘图标重新设置。", "警告", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
         private void ChangeHotkey(uint newMod, uint newVk)
         {
+            uint oldMod = _modifiers;
+            uint oldVk = _vk;
+
             UnregisterHotKey(_msgWindow.Handle, HOTKEY_ID);
-            _modifiers = newMod;
-            _vk = newVk;
             
-            if (RegisterHotKey(_msgWindow.Handle, HOTKEY_ID, _modifiers, _vk))
+            if (RegisterHotKey(_msgWindow.Handle, HOTKEY_ID, newMod, newVk))
             {
+                _modifiers = newMod;
+                _vk = newVk;
                 SaveConfig(_modifiers, _vk);
-                // 动态更新菜单文字
                 _trayIcon.ContextMenuStrip.Items[0].Text = $"一键开关 ({GetHotkeyString(_modifiers, _vk)})";
             }
             else
             {
-                MessageBox.Show("该快捷键已被占用，请换一个！", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                RegisterHotKey(_msgWindow.Handle, HOTKEY_ID, _modifiers, _vk);
+                MessageBox.Show("该快捷键已被其他软件占用，请换一个！", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                RegisterHotKey(_msgWindow.Handle, HOTKEY_ID, oldMod, oldVk);
             }
         }
 
         public void OnHotkeyPressed() => ToggleLight();
         
-        // 辅助方法：将底层代码转换回好看的文字
         private string GetHotkeyString(uint mod, uint vk)
         {
             string text = "";
             if ((mod & 0x0002) != 0) text += "Ctrl+";
             if ((mod & 0x0001) != 0) text += "Alt+";
             if ((mod & 0x0004) != 0) text += "Shift+";
-            text += ((Keys)vk).ToString();
+            try { text += ((Keys)vk).ToString(); } catch { text += "Unknown"; }
             return text;
         }
         #endregion
@@ -170,12 +237,12 @@ namespace SmartLight
             _currentState = status;
             if (status == "100")
             {
-                if (File.Exists("on.ico")) _trayIcon.Icon = new Icon("on.ico");
+                _trayIcon.Icon = CreateBulbIcon(true); // 动态生成亮图标
                 _trayIcon.Text = "智能灯：已开启";
             }
             else
             {
-                if (File.Exists("off.ico")) _trayIcon.Icon = new Icon("off.ico");
+                _trayIcon.Icon = CreateBulbIcon(false); // 动态生成暗图标
                 _trayIcon.Text = "智能灯：已关闭";
             }
         }
@@ -190,7 +257,8 @@ namespace SmartLight
                 Size = new Size(350, 180), 
                 StartPosition = FormStartPosition.CenterScreen,
                 FormBorderStyle = FormBorderStyle.FixedDialog,
-                MaximizeBox = false
+                MaximizeBox = false,
+                MinimizeBox = false
             };
             
             var label = new Label { Text = "请在下方按下快捷键 (支持 F1-F12 或 组合键):", Location = new Point(20, 20), AutoSize = true };
@@ -242,6 +310,7 @@ namespace SmartLight
 
         private void ExitApp()
         {
+            _syncTimer.Stop();
             _trayIcon.Visible = false;
             UnregisterHotKey(_msgWindow.Handle, HOTKEY_ID);
             Application.Exit();
