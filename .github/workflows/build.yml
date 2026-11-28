@@ -1,29 +1,25 @@
 name: Build C# App
 
 on:
-  workflow_dispatch: # 仅保留手动触发，在 GitHub 仓库页面手动点击运行
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: windows-latest
     steps:
-    # 1. 升级到 checkout@v5，底层已切换为 Node 24
     - name: Checkout Code
-      uses: actions/checkout@v5
+      uses: actions/checkout@v7
 
-    # 2. 升级到 setup-dotnet@v5，解决 Node 20 弃用问题
     - name: Setup .NET
-      uses: actions/setup-dotnet@v5
+      uses: actions/setup-dotnet@v6
       with:
-        dotnet-version: '8.0.x'
+        dotnet-version: '10.0.x'
 
-    # 3. 编译与发布
     - name: Publish
       run: dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true
 
-    # 4. 升级到 upload-artifact@v6，默认跑在 Node 24 上
     - name: Upload Artifact
-      uses: actions/upload-artifact@v6
+      uses: actions/upload-artifact@v7
       with:
         name: SmartLight-Exe
-        path: bin/Release/net8.0-windows/win-x64/publish/
+        path: bin/Release/net10.0-windows/win-x64/publish/
