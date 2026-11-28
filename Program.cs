@@ -23,7 +23,7 @@ namespace SmartLight
     {
         private NotifyIcon _trayIcon;
         private System.Windows.Forms.Timer _syncTimer;
-        private string _url = "http://192.168.1.11/light.sh"; // 已修复
+        private string _url = "http://192.168.1.11/light.sh";
         private string _currentState = "UNKNOWN";
         private HttpClient _http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(500) };
         
@@ -158,7 +158,8 @@ namespace SmartLight
             }
         }
 
-        private void ChangeHotkey(uint newMod, uint newVk)
+        // 核心：改为返回 bool 以便界面判断是否成功
+        private bool TryChangeHotkey(uint newMod, uint newVk)
         {
             uint oldMod = _modifiers;
             uint oldVk = _vk;
@@ -171,11 +172,13 @@ namespace SmartLight
                 _vk = newVk;
                 SaveConfig(_modifiers, _vk);
                 _trayIcon.ContextMenuStrip.Items[0].Text = $"一键开关 ({GetHotkeyString(_modifiers, _vk)})";
+                return true;
             }
             else
             {
-                MessageBox.Show("该快捷键已被其他软件占用，请换一个！", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                // 恢复旧快捷键
                 RegisterHotKey(_msgWindow.Handle, HOTKEY_ID, oldMod, oldVk);
+                return false;
             }
         }
 
@@ -240,62 +243,93 @@ namespace SmartLight
         }
         #endregion
 
-        #region 设置界面
+        #region 设置界面 (完美复刻 Python 体验)
         private void ShowSettings()
         {
             var form = new Form 
             { 
                 Text = "设置快捷键", 
-                Size = new Size(350, 180), 
+                Size = new Size(320, 160), 
                 StartPosition = FormStartPosition.CenterScreen,
                 FormBorderStyle = FormBorderStyle.FixedDialog,
                 MaximizeBox = false,
-                MinimizeBox = false
+                MinimizeBox = false,
+                KeyPreview = true, // 关键：让 Form 优先获取键盘事件
+                BackColor = Color.White
             };
             
-            var label = new Label { Text = "请在下方按下快捷键 (支持 F1-F12 或 组合键):", Location = new Point(20, 20), AutoSize = true };
-            var textBox = new TextBox { Location = new Point(20, 50), Width = 280, ReadOnly = true, BackColor = Color.White };
-            var btn = new Button { Text = "保存", Location = new Point(20, 90), Width = 80 };
+            var label = new Label 
+            { 
+                Text = "请直接在键盘上按下新的组合键\n(支持 F1-F12 或 组合键，按 Esc 取消)", 
+                Location = new Point(10, 20), 
+                Size = new Size(300, 40),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Font = new Font("Microsoft YaHei", 10)
+            };
+
+            var statusLabel = new Label 
+            { 
+                Text = "等待按键中...", 
+                Location = new Point(10, 70), 
+                Size = new Size(300, 30),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Font = new Font("Microsoft YaHei", 11, FontStyle.Bold),
+                ForeColor = Color.Crimson
+            };
             
-            textBox.KeyDown += (s, e) =>
+            form.Controls.Add(label);
+            form.Controls.Add(statusLabel);
+
+            // 拦截整个窗口的按键
+            form.KeyDown += (s, e) =>
             {
-                e.SuppressKeyPress = true; 
+                e.SuppressKeyPress = true; // 阻止按键发出“滴”的系统提示音
                 e.Handled = true;
+
+                // 按 Esc 取消
+                if (e.KeyCode == Keys.Escape)
+                {
+                    form.Close();
+                    return;
+                }
+
+                // 忽略只按了修饰键（Ctrl/Alt/Shift）的情况
+                if (e.KeyCode == Keys.ControlKey || e.KeyCode == Keys.Menu || e.KeyCode == Keys.ShiftKey)
+                    return;
 
                 uint mod = 0;
                 if (e.Control) mod |= 0x0002;
                 if (e.Alt) mod |= 0x0001;
                 if (e.Shift) mod |= 0x0004;
 
-                if (e.KeyCode == Keys.ControlKey || e.KeyCode == Keys.Menu || e.KeyCode == Keys.ShiftKey)
-                    return;
-
                 string display = "";
                 if (e.Control) display += "Ctrl+";
                 if (e.Alt) display += "Alt+";
                 if (e.Shift) display += "Shift+";
                 display += e.KeyCode.ToString();
-                textBox.Text = display;
 
-                textBox.Tag = new Tuple<uint, uint>(mod, (uint)e.KeyCode);
-            };
-
-            btn.Click += (s, e) =>
-            {
-                if (textBox.Tag is Tuple<uint, uint> result)
+                // 尝试注册
+                if (TryChangeHotkey(mod, (uint)e.KeyCode))
                 {
-                    ChangeHotkey(result.Item1, result.Item2);
-                    form.Close();
+                    statusLabel.Text = $"设置成功：{display}";
+                    statusLabel.ForeColor = Color.Green;
+                    
+                    // 0.8秒后自动关闭
+                    var closeTimer = new System.Windows.Forms.Timer { Interval = 800 };
+                    closeTimer.Tick += (ts, te) =>
+                    {
+                        closeTimer.Stop();
+                        form.Close();
+                    };
+                    closeTimer.Start();
                 }
                 else
                 {
-                    MessageBox.Show("请先按下一个快捷键！", "提示");
+                    statusLabel.Text = "快捷键被占用，请换一个！";
+                    statusLabel.ForeColor = Color.Crimson;
                 }
             };
 
-            form.Controls.Add(label);
-            form.Controls.Add(textBox);
-            form.Controls.Add(btn);
             form.Show();
         }
         #endregion
