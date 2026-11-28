@@ -23,7 +23,7 @@ namespace SmartLight
     {
         private NotifyIcon _trayIcon;
         private System.Windows.Forms.Timer _syncTimer;
-        private string _url := "http://192.168.1.11/light.sh";
+        private string _url = "http://192.168.1.11/light.sh"; // 已修复
         private string _currentState = "UNKNOWN";
         private HttpClient _http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(500) };
         
@@ -40,7 +40,6 @@ namespace SmartLight
 
         public LightContext()
         {
-            // 启动时默认显示关灯状态的动态图标
             _trayIcon = new NotifyIcon
             {
                 Icon = CreateBulbIcon(false),
@@ -75,13 +74,11 @@ namespace SmartLight
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.Clear(Color.Transparent);
 
-                // 定义颜色
                 Color glowColor = isOn ? Color.FromArgb(150, 255, 210, 0) : Color.FromArgb(60, 150, 150, 150);
                 Color coreColor = isOn ? Color.FromArgb(255, 255, 240, 100) : Color.FromArgb(255, 120, 120, 120);
                 Color baseColor = Color.FromArgb(255, 60, 60, 60);
                 Color highlightColor = isOn ? Color.FromArgb(200, 255, 255, 255) : Color.FromArgb(100, 180, 180, 180);
 
-                // 1. 绘制光晕 (使用径向渐变模拟高斯模糊)
                 using (GraphicsPath path = new GraphicsPath())
                 {
                     path.AddEllipse(2, 2, size - 4, size - 4);
@@ -93,24 +90,21 @@ namespace SmartLight
                     }
                 }
 
-                // 2. 绘制灯泡玻璃主体
                 using (SolidBrush brush = new SolidBrush(coreColor))
                 {
-                    g.FillEllipse(brush, 18, 8, 28, 28); // 圆头
+                    g.FillEllipse(brush, 18, 8, 28, 28);
                     Point[] neckPoints = {
                         new Point(21, 30), new Point(43, 30),
                         new Point(38, 45), new Point(26, 45)
                     };
-                    g.FillPolygon(brush, neckPoints); // 颈部
+                    g.FillPolygon(brush, neckPoints);
                 }
 
-                // 3. 绘制高光
                 using (SolidBrush brush = new SolidBrush(highlightColor))
                 {
                     g.FillEllipse(brush, 23, 13, 8, 8);
                 }
 
-                // 4. 绘制金属底座
                 using (SolidBrush brush = new SolidBrush(baseColor))
                 {
                     g.FillRectangle(brush, 25, 45, 14, 4);
@@ -119,15 +113,13 @@ namespace SmartLight
                 }
             }
 
-            // 将 Bitmap 转换为 Icon，并释放句柄防止内存泄漏
             IntPtr hIcon = bmp.GetHicon();
             Icon icon = Icon.FromHandle(hIcon);
             Icon clonedIcon = (Icon)icon.Clone();
-            DestroyIcon(hIcon); // 关键：必须释放，否则会内存泄漏
+            DestroyIcon(hIcon); 
             bmp.Dispose();
             return clonedIcon;
         }
-        // =================================================
 
         #region 快捷键配置与注册
         private void LoadConfig()
@@ -237,12 +229,12 @@ namespace SmartLight
             _currentState = status;
             if (status == "100")
             {
-                _trayIcon.Icon = CreateBulbIcon(true); // 动态生成亮图标
+                _trayIcon.Icon = CreateBulbIcon(true);
                 _trayIcon.Text = "智能灯：已开启";
             }
             else
             {
-                _trayIcon.Icon = CreateBulbIcon(false); // 动态生成暗图标
+                _trayIcon.Icon = CreateBulbIcon(false);
                 _trayIcon.Text = "智能灯：已关闭";
             }
         }
