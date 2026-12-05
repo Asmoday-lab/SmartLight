@@ -11,8 +11,10 @@ namespace SmartLight
 {
     static class Program
     {
-        // 静态 HttpClient 复用
-        private static readonly HttpClient _httpClient = new HttpClient { Timeout = TimeSpan.FromMilliseconds(800) };
+        private static readonly HttpClient _httpClient = new HttpClient
+        {
+            Timeout = TimeSpan.FromMilliseconds(800)
+        };
 
         [STAThread]
         static void Main()
@@ -22,33 +24,42 @@ namespace SmartLight
         }
     }
 
+    public enum LightState
+    {
+        Unknown,
+        On,
+        Off
+    }
+
     public class LightContext : ApplicationContext
     {
         private NotifyIcon _trayIcon;
         private System.Windows.Forms.Timer _syncTimer;
         private readonly HttpClient _http;
-        private string _url = "http://192.168.1.11/light.sh";
-        private string _currentState = "UNKNOWN";
+        private readonly string _url = "http://192.168.1.11/light.sh";
+        private LightState _state = LightState.Unknown;
 
-        private string _configPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config_v2.ini");
+        private readonly string _configPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config_v2.ini");
         private MessageWindow _msgWindow;
         private const int HOTKEY_ID = 1;
 
         private uint _modifiers = 0x0002; // Ctrl
         private uint _vk = 0x7B; // F12
 
-        [DllImport("user32.dll")] private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
-        [DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
-        [DllImport("user32.dll", CharSet = CharSet.Auto)] private static extern bool DestroyIcon(IntPtr handle);
+        [DllImport("user32.dll")]
+        private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+        [DllImport("user32.dll")]
+        private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern bool DestroyIcon(IntPtr handle);
 
         public LightContext(HttpClient http)
         {
             _http = http;
+
             _trayIcon = new NotifyIcon
             {
-                Icon = CreateBulbIcon(false),
                 Visible = true,
-                Text = "智能灯：正在同步...",
                 ContextMenuStrip = new ContextMenuStrip()
             };
 
@@ -62,16 +73,17 @@ namespace SmartLight
             LoadConfig();
             RegisterCurrentHotkey();
 
-            // 重点：启动时同步，并且处理失败回退
-            _ = RunStartupSync();
+            SetTrayUi(LightState.Unknown);
+
+            // 启动状态检查
+            _ = StartupSync();
 
             _syncTimer = new System.Windows.Forms.Timer { Interval = 3000 };
             _syncTimer.Tick += async (s, e) => await SyncStatusAsync();
             _syncTimer.Start();
         }
 
-        /// <summary>启动阶段优先同步状态，失败给默认提示</summary>
-        private async Task RunStartupSync()
+        private async Task StartupSync()
         {
             try
             {
@@ -79,90 +91,122 @@ namespace SmartLight
             }
             catch
             {
-                // 启动同步失败，更新界面提示，不再卡死在“正在同步”
-                _trayIcon.Text = "智能灯：状态获取失败";
-                // 图标沿用关灯图标，你也可以改成一个专门的未知图标
-                UpdateUI("0");
+                SetTrayUi(LightState.Unknown);
             }
         }
 
-        // ================= 动态绘制图标 =================
-        private Icon CreateBulbIcon(bool isOn)
+        private Icon CreateBulbIcon(LightState state)
         {
             int size = 64;
-            Bitmap bmp = new Bitmap(size, size);
-            try
+            using var bmp = new Bitmap(size, size);
+            using var g = Graphics.FromImage(bmp);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Color.Transparent);
+
+            Color glowColor, coreColor;
+            if (state == LightState.On)
             {
-                using (Graphics g = Graphics.FromImage(bmp))
-                {
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    g.Clear(Color.Transparent);
-
-                    Color glowColor = isOn ? Color.FromArgb(150, 255, 210, 0) : Color.FromArgb(60, 150, 150, 150);
-                    Color coreColor = isOn ? Color.FromArgb(255, 255, 240, 100) : Color.FromArgb(255, 120, 120, 120);
-                    Color baseColor = Color.FromArgb(255, 60, 60, 60);
-                    Color highlightColor = isOn ? Color.FromArgb(200, 255, 255, 255) : Color.FromArgb(100, 180, 180, 180);
-
-                    using (GraphicsPath path = new GraphicsPath())
-                    using (PathGradientBrush brush = new PathGradientBrush(path))
-                    {
-                        path.AddEllipse(2, 2, size - 4, size - 4);
-                        brush.CenterColor = glowColor;
-                        brush.SurroundColors = new[] { Color.Transparent };
-                        g.FillPath(brush, path);
-                    }
-
-                    using (SolidBrush brush = new SolidBrush(coreColor))
-                    {
-                        g.FillEllipse(brush, 18, 8, 28, 28);
-                        Point[] neckPoints = {
-                            new Point(21, 30), new Point(43, 30),
-                            new Point(38, 45), new Point(26, 45)
-                        };
-                        g.FillPolygon(brush, neckPoints);
-                    }
-
-                    using (SolidBrush brush = new SolidBrush(highlightColor))
-                    {
-                        g.FillEllipse(brush, 23, 13, 8, 8);
-                    }
-
-                    using (SolidBrush brush = new SolidBrush(baseColor))
-                    {
-                        g.FillRectangle(brush, 25, 45, 14, 4);
-                        g.FillRectangle(brush, 27, 50, 10, 4);
-                        g.FillRectangle(brush, 29, 55, 6, 3);
-                    }
-                }
-
-                IntPtr hIcon = bmp.GetHicon();
-                Icon icon = Icon.FromHandle(hIcon);
-                Icon clonedIcon = (Icon)icon.Clone();
-                DestroyIcon(hIcon);
-                return clonedIcon;
+                glowColor = Color.FromArgb(150, 255, 210, 0);
+                coreColor = Color.FromArgb(255, 255, 240, 100);
             }
-            finally
+            else if (state == LightState.Off)
             {
-                bmp.Dispose();
+                glowColor = Color.FromArgb(60, 150, 150, 150);
+                coreColor = Color.FromArgb(255, 120, 120, 120);
+            }
+            else
+            {
+                // 未知状态：灰蓝提示色
+                glowColor = Color.FromArgb(80, 80, 120, 180);
+                coreColor = Color.FromArgb(255, 80, 110, 160);
+            }
+
+            Color baseColor = Color.FromArgb(255, 60, 60, 60);
+            Color highlightColor = state == LightState.On
+                ? Color.FromArgb(200, 255, 255, 255)
+                : Color.FromArgb(100, 180, 180, 180);
+
+            using (var path = new GraphicsPath())
+            using (var brush = new PathGradientBrush(path))
+            {
+                path.AddEllipse(2, 2, size - 4, size - 4);
+                brush.CenterColor = glowColor;
+                brush.SurroundColors = new[] { Color.Transparent };
+                g.FillPath(brush, path);
+            }
+
+            using (var brush = new SolidBrush(coreColor))
+            {
+                g.FillEllipse(brush, 18, 8, 28, 28);
+                Point[] neckPoints =
+                {
+                    new Point(21, 30), new Point(43, 30),
+                    new Point(38, 45), new Point(26, 45)
+                };
+                g.FillPolygon(brush, neckPoints);
+            }
+
+            using (var brush = new SolidBrush(highlightColor))
+            {
+                g.FillEllipse(brush, 23, 13, 8, 8);
+            }
+
+            using (var brush = new SolidBrush(baseColor))
+            {
+                g.FillRectangle(brush, 25, 45, 14, 4);
+                g.FillRectangle(brush, 27, 50, 10, 4);
+                g.FillRectangle(brush, 29, 55, 6, 3);
+            }
+
+            IntPtr hIcon = bmp.GetHicon();
+            Icon icon = Icon.FromHandle(hIcon);
+            Icon cloned = (Icon)icon.Clone();
+            DestroyIcon(hIcon);
+            return cloned;
+        }
+
+        private void SetTrayUi(LightState state)
+        {
+            if (_trayIcon.ContextMenuStrip != null && _trayIcon.ContextMenuStrip.InvokeRequired)
+            {
+                _trayIcon.ContextMenuStrip.Invoke(new Action(() => SetTrayUi(state)));
+                return;
+            }
+
+            _state = state;
+            _trayIcon.Icon?.Dispose();
+
+            switch (state)
+            {
+                case LightState.On:
+                    _trayIcon.Icon = CreateBulbIcon(LightState.On);
+                    _trayIcon.Text = "智能灯：已开启";
+                    break;
+                case LightState.Off:
+                    _trayIcon.Icon = CreateBulbIcon(LightState.Off);
+                    _trayIcon.Text = "智能灯：已关闭";
+                    break;
+                default:
+                    _trayIcon.Icon = CreateBulbIcon(LightState.Unknown);
+                    _trayIcon.Text = "智能灯：状态未知";
+                    break;
             }
         }
 
-        #region 快捷键配置与注册
+        #region Hotkey
         private void LoadConfig()
         {
-            if (File.Exists(_configPath))
+            if (!File.Exists(_configPath)) return;
+            try
             {
-                try
+                var lines = File.ReadAllLines(_configPath);
+                if (lines.Length >= 2)
                 {
-                    var lines = File.ReadAllLines(_configPath);
-                    if (lines.Length >= 2)
-                    {
-                        _modifiers = uint.Parse(lines[0]);
-                        _vk = uint.Parse(lines[1]);
-                    }
+                    _modifiers = uint.Parse(lines[0]);
+                    _vk = uint.Parse(lines[1]);
                 }
-                catch { }
             }
+            catch { }
         }
 
         private void SaveConfig(uint mod, uint vk)
@@ -177,10 +221,11 @@ namespace SmartLight
 
         private void RegisterCurrentHotkey()
         {
-            bool success = RegisterHotKey(_msgWindow.Handle, HOTKEY_ID, _modifiers, _vk);
-            if (!success)
+            bool ok = RegisterHotKey(_msgWindow.Handle, HOTKEY_ID, _modifiers, _vk);
+            if (!ok)
             {
-                MessageBox.Show("默认快捷键被占用！\n请右键托盘图标重新设置。", "警告", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("默认快捷键被占用！\n请右键托盘图标重新设置。", "警告",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -190,7 +235,6 @@ namespace SmartLight
             uint oldVk = _vk;
 
             UnregisterHotKey(_msgWindow.Handle, HOTKEY_ID);
-
             if (RegisterHotKey(_msgWindow.Handle, HOTKEY_ID, newMod, newVk))
             {
                 _modifiers = newMod;
@@ -199,11 +243,9 @@ namespace SmartLight
                 _trayIcon.ContextMenuStrip.Items[0].Text = $"一键开关 ({GetHotkeyString(_modifiers, _vk)})";
                 return true;
             }
-            else
-            {
-                RegisterHotKey(_msgWindow.Handle, HOTKEY_ID, oldMod, oldVk);
-                return false;
-            }
+
+            RegisterHotKey(_msgWindow.Handle, HOTKEY_ID, oldMod, oldVk);
+            return false;
         }
 
         public void OnHotkeyPressed() => ToggleLight();
@@ -219,70 +261,59 @@ namespace SmartLight
         }
         #endregion
 
-        #region 网络请求与状态同步
+        #region Network
         private async void ToggleLight()
         {
-            if (_currentState == "100")
-            {
-                UpdateUI("0");
-                await SendRequestAsync("off");
-            }
-            else
-            {
-                UpdateUI("100");
-                await SendRequestAsync("on");
-            }
+            LightState target = _state == LightState.On ? LightState.Off : LightState.On;
+            string cmd = target == LightState.On ? "on" : "off";
+
+            // 先本地预更新（注意：设备没收到时会在下次轮询被校正回来）
+            SetTrayUi(target);
+            await SendRequestAsync(cmd);
         }
 
         private async Task SendRequestAsync(string cmd)
         {
             try
             {
-                await _http.GetAsync($"{_url}?{cmd}");
+                using var resp = await _http.GetAsync($"{_url}?{cmd}");
+                // 不在这里改状态，交给定时同步确认真实状态
             }
-            catch
-            {
-                // 发送失败不阻塞，交给下一次定时器同步校正真实状态
-            }
+            catch { }
         }
 
         private async Task SyncStatusAsync()
         {
             try
             {
-                var res = await _http.GetStringAsync($"{_url}?status");
-                var status = res.Trim();
-                if (status == "100" || status == "0")
+                using var resp = await _http.GetAsync($"{_url}?status");
+                if (!resp.IsSuccessStatusCode)
                 {
-                    UpdateUI(status);
+                    SetTrayUi(LightState.Unknown);
+                    return;
                 }
+
+                string raw = await resp.Content.ReadAsStringAsync();
+                string status = raw.Trim();
+
+                if (status == "100")
+                    SetTrayUi(LightState.On);
+                else if (status == "0")
+                    SetTrayUi(LightState.Off);
+                else
+                    SetTrayUi(LightState.Unknown);
             }
             catch
             {
-                // 网络异常静默，定时器 3s 重试
-            }
-        }
-
-        private void UpdateUI(string status)
-        {
-            _currentState = status;
-            if (status == "100")
-            {
-                _trayIcon.Icon = CreateBulbIcon(true);
-                _trayIcon.Text = "智能灯：已开启";
-            }
-            else
-            {
-                _trayIcon.Icon = CreateBulbIcon(false);
-                _trayIcon.Text = "智能灯：已关闭";
+                SetTrayUi(LightState.Unknown);
             }
         }
         #endregion
 
-        #region 设置界面
+        #region Settings Form
         private void ShowSettings()
         {
-            var form = new Form
+            using var form = new Form
             {
                 Text = "设置快捷键",
                 Size = new Size(320, 160),
@@ -296,7 +327,7 @@ namespace SmartLight
 
             var label = new Label
             {
-                Text = "请直接在键盘上按下新的组合键\n(支持 F1-F12 或 组合键，按 Esc 取消)",
+                Text = "请直接在键盘上按下新的组合键\n(支持 F1-F12 或组合键，按 Esc 取消)",
                 Location = new Point(10, 20),
                 Size = new Size(300, 40),
                 TextAlign = ContentAlignment.MiddleCenter,
@@ -323,6 +354,7 @@ namespace SmartLight
 
                 if (e.KeyCode == Keys.Escape)
                 {
+                    form.DialogResult = DialogResult.Cancel;
                     form.Close();
                     return;
                 }
@@ -350,6 +382,8 @@ namespace SmartLight
                     closeTimer.Tick += (ts, te) =>
                     {
                         closeTimer.Stop();
+                        closeTimer.Dispose();
+                        form.DialogResult = DialogResult.OK;
                         form.Close();
                     };
                     closeTimer.Start();
@@ -361,22 +395,29 @@ namespace SmartLight
                 }
             };
 
-            form.Show();
+            form.ShowDialog();
         }
         #endregion
 
         private void ExitApp()
         {
-            _syncTimer.Stop();
-            _trayIcon.Visible = false;
+            _syncTimer?.Stop();
+            _syncTimer?.Dispose();
+
             UnregisterHotKey(_msgWindow.Handle, HOTKEY_ID);
+            _msgWindow.DestroyHandle();
+
+            _trayIcon.Visible = false;
+            _trayIcon.Icon?.Dispose();
+            _trayIcon.Dispose();
+
             Application.Exit();
         }
     }
 
     public class MessageWindow : NativeWindow
     {
-        private LightContext _context;
+        private readonly LightContext _context;
         public MessageWindow(LightContext context)
         {
             _context = context;
