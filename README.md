@@ -9,7 +9,7 @@
 | `server/` | Go 服务端，读写 sysfs 手电筒节点，提供 `/sse` 与 `/api/control` |
 | `web/` | 网页前端，毛玻璃 UI + EventSource + 乐观 UI |
 | `client/` | Windows 托盘客户端（C# / WinForms），全局热键 + 实时状态 |
-| `scripts/weblight.sh` | 老手机开机自启与进程守护脚本 |
+| `scripts/weblight.sh` | 老手机开机自启脚本 |
 
 ## 构建
 
@@ -31,8 +31,6 @@
 | `WEBLIGHT_TORCH_PATH` | `/sys/class/leds/flashlight/brightness` | 手电筒 sysfs 节点 |
 | `WEBLIGHT_ON_VALUE` | `100` | 开灯写入值（按机型调整） |
 | `WEBLIGHT_OFF_VALUE` | `0` | 关灯写入值 |
-
-守护脚本可用 `WEBLIGHT_DIR`、`WEBLIGHT_LOG`、`WEBLIGHT_CHECK_INTERVAL` 覆盖目录、日志路径与检查间隔。
 
 ## 部署客户端
 
