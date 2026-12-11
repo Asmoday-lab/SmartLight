@@ -25,6 +25,7 @@ namespace WebLight
     public class LightContext : ApplicationContext
     {
         private NotifyIcon _trayIcon;
+        private ContextMenuStrip _menu;
         private readonly HttpClient _http;
         private readonly string _baseUrl = "http://192.168.1.11"; // 改为你老手机的局域网IP
         private LightState _state = LightState.Unknown;
@@ -50,21 +51,22 @@ namespace WebLight
         {
             _http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
 
+            _menu = new ContextMenuStrip();
             _trayIcon = new NotifyIcon
             {
                 Visible = true,
-                ContextMenuStrip = new ContextMenuStrip()
+                ContextMenuStrip = _menu
             };
 
-            _trayIcon.ContextMenuStrip.Items.Add($"一键开关 (Ctrl+F12)", null, (s, e) => ToggleLight());
-            _trayIcon.ContextMenuStrip.Items.Add("设置快捷键", null, (s, e) => ShowSettings());
-            _trayIcon.ContextMenuStrip.Items.Add(new ToolStripSeparator());
-            _trayIcon.ContextMenuStrip.Items.Add("退出", null, (s, e) => ExitApp());
+            _menu.Items.Add($"一键开关 (Ctrl+F12)", null, (s, e) => ToggleLight());
+            _menu.Items.Add("设置快捷键", null, (s, e) => ShowSettings());
+            _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add("退出", null, (s, e) => ExitApp());
             _trayIcon.MouseDoubleClick += (s, e) => ToggleLight();
 
             _msgWindow = new MessageWindow(this);
             LoadConfig();
-            _trayIcon.ContextMenuStrip.Items[0].Text = $"一键开关 ({GetHotkeyString(_modifiers, _vk)})";
+            _menu.Items[0].Text = $"一键开关 ({GetHotkeyString(_modifiers, _vk)})";
             RegisterCurrentHotkey();
             SetTrayUi(LightState.Unknown);
 
@@ -85,7 +87,7 @@ namespace WebLight
                     using var stream = await response.Content.ReadAsStreamAsync();
                     using var reader = new StreamReader(stream);
 
-                    string line;
+                    string? line;
                     while ((line = await reader.ReadLineAsync()) != null)
                     {
                         if (token.IsCancellationRequested) break;
@@ -176,9 +178,9 @@ namespace WebLight
 
         private void SetTrayUi(LightState state)
         {
-            if (_trayIcon.ContextMenuStrip != null && _trayIcon.ContextMenuStrip.InvokeRequired)
+            if (_menu.InvokeRequired)
             {
-                _trayIcon.ContextMenuStrip.Invoke(new Action(() => SetTrayUi(state)));
+                _menu.Invoke(new Action(() => SetTrayUi(state)));
                 return;
             }
 
@@ -260,7 +262,7 @@ namespace WebLight
                 _modifiers = newMod;
                 _vk = newVk;
                 SaveConfig(_modifiers, _vk);
-                _trayIcon.ContextMenuStrip.Items[0].Text = $"一键开关 ({GetHotkeyString(_modifiers, _vk)})";
+                _menu.Items[0].Text = $"一键开关 ({GetHotkeyString(_modifiers, _vk)})";
                 return true;
             }
             RegisterHotKey(_msgWindow.Handle, HOTKEY_ID, oldMod, oldVk);

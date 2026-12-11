@@ -9,11 +9,12 @@ jobs:
   build-go:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Setup Go
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@v7
       with:
-        go-version: '1.21'
+        go-version: '1.27.5'
+        cache: false # 无第三方依赖、不生成 go.sum，关闭缓存以避免 restore 警告
     - name: Build Go Server (ARMv7)
       run: |
         cd server
@@ -25,7 +26,7 @@ jobs:
         cp server/weblight_arm release/
         cp web/index.html release/
     - name: Upload Go Package
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: WebLight-Server-Package
         path: release/
@@ -33,17 +34,17 @@ jobs:
   build-csharp:
     runs-on: windows-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     - name: Setup .NET
-      uses: actions/setup-dotnet@v4
+      uses: actions/setup-dotnet@v6
       with:
-        dotnet-version: '8.0.x'
+        dotnet-version: '10.0.x'
     - name: Publish C# Client
       run: |
         cd client
         dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o publish
     - name: Upload C# Client
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: WebLight-Desktop-Client
         path: client/publish/
