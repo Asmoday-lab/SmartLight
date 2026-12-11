@@ -4,39 +4,29 @@ using System.Drawing.Drawing2D;
 using System.IO;
 using System.Net.Http;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
-namespace SmartLight
+namespace WebLight
 {
     static class Program
     {
-        private static readonly HttpClient _httpClient = new HttpClient
-        {
-            Timeout = TimeSpan.FromMilliseconds(800)
-        };
-
         [STAThread]
         static void Main()
         {
             ApplicationConfiguration.Initialize();
-            Application.Run(new LightContext(_httpClient));
+            Application.Run(new LightContext());
         }
     }
 
-    public enum LightState
-    {
-        Unknown,
-        On,
-        Off
-    }
+    public enum LightState { Unknown, On, Off }
 
     public class LightContext : ApplicationContext
     {
         private NotifyIcon _trayIcon;
-        private System.Windows.Forms.Timer _syncTimer;
         private readonly HttpClient _http;
-        private readonly string _url = "http://192.168.1.11/light.sh";
+        private readonly string _baseUrl = "http://192.168.1.11"; // 改为你老手机的局域网IP
         private LightState _state = LightState.Unknown;
 
         private readonly string _configPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config_v2.ini");
@@ -46,6 +36,9 @@ namespace SmartLight
         private uint _modifiers = 0x0002; // Ctrl
         private uint _vk = 0x7B; // F12
 
+        private CancellationTokenSource _cts;
+        private Task _sseTask;
+
         [DllImport("user32.dll")]
         private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
         [DllImport("user32.dll")]
@@ -53,9 +46,9 @@ namespace SmartLight
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         private static extern bool DestroyIcon(IntPtr handle);
 
-        public LightContext(HttpClient http)
+        public LightContext()
         {
-            _http = http;
+            _http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
 
             _trayIcon = new NotifyIcon
             {
@@ -63,7 +56,7 @@ namespace SmartLight
                 ContextMenuStrip = new ContextMenuStrip()
             };
 
-            _trayIcon.ContextMenuStrip.Items.Add("一键开关 (Ctrl+F12)", null, (s, e) => ToggleLight());
+            _trayIcon.ContextMenuStrip.Items.Add($"一键开关 (Ctrl+F12)", null, (s, e) => ToggleLight());
             _trayIcon.ContextMenuStrip.Items.Add("设置快捷键", null, (s, e) => ShowSettings());
             _trayIcon.ContextMenuStrip.Items.Add(new ToolStripSeparator());
             _trayIcon.ContextMenuStrip.Items.Add("退出", null, (s, e) => ExitApp());
@@ -71,27 +64,46 @@ namespace SmartLight
 
             _msgWindow = new MessageWindow(this);
             LoadConfig();
+            _trayIcon.ContextMenuStrip.Items[0].Text = $"一键开关 ({GetHotkeyString(_modifiers, _vk)})";
             RegisterCurrentHotkey();
-
             SetTrayUi(LightState.Unknown);
 
-            // 启动状态检查
-            _ = StartupSync();
-
-            _syncTimer = new System.Windows.Forms.Timer { Interval = 3000 };
-            _syncTimer.Tick += async (s, e) => await SyncStatusAsync();
-            _syncTimer.Start();
+            _cts = new CancellationTokenSource();
+            _sseTask = Task.Run(() => ListenToSSEAsync(_cts.Token));
         }
 
-        private async Task StartupSync()
+        private async Task ListenToSSEAsync(CancellationToken token)
         {
-            try
+            while (!token.IsCancellationRequested)
             {
-                await SyncStatusAsync();
-            }
-            catch
-            {
-                SetTrayUi(LightState.Unknown);
+                try
+                {
+                    using var request = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/sse");
+                    using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+                    response.EnsureSuccessStatusCode();
+
+                    using var stream = await response.Content.ReadAsStreamAsync();
+                    using var reader = new StreamReader(stream);
+
+                    string line;
+                    while ((line = await reader.ReadLineAsync()) != null)
+                    {
+                        if (token.IsCancellationRequested) break;
+
+                        if (line.StartsWith("data: "))
+                        {
+                            string status = line.Substring(6).Trim();
+                            if (status == "on") SetTrayUi(LightState.On);
+                            else if (status == "off") SetTrayUi(LightState.Off);
+                        }
+                    }
+                }
+                catch
+                {
+                    SetTrayUi(LightState.Unknown);
+                }
+
+                try { await Task.Delay(3000, token); } catch { break; }
             }
         }
 
@@ -116,7 +128,6 @@ namespace SmartLight
             }
             else
             {
-                // 未知状态：灰蓝提示色
                 glowColor = Color.FromArgb(80, 80, 120, 180);
                 coreColor = Color.FromArgb(255, 80, 110, 160);
             }
@@ -147,9 +158,7 @@ namespace SmartLight
             }
 
             using (var brush = new SolidBrush(highlightColor))
-            {
                 g.FillEllipse(brush, 23, 13, 8, 8);
-            }
 
             using (var brush = new SolidBrush(baseColor))
             {
@@ -180,20 +189,32 @@ namespace SmartLight
             {
                 case LightState.On:
                     _trayIcon.Icon = CreateBulbIcon(LightState.On);
-                    _trayIcon.Text = "智能灯：已开启";
+                    _trayIcon.Text = "WebLight：已开启";
                     break;
                 case LightState.Off:
                     _trayIcon.Icon = CreateBulbIcon(LightState.Off);
-                    _trayIcon.Text = "智能灯：已关闭";
+                    _trayIcon.Text = "WebLight：已关闭";
                     break;
                 default:
                     _trayIcon.Icon = CreateBulbIcon(LightState.Unknown);
-                    _trayIcon.Text = "智能灯：状态未知";
+                    _trayIcon.Text = "WebLight：连接断开";
                     break;
             }
         }
 
-        #region Hotkey
+        private async void ToggleLight()
+        {
+            LightState target = _state == LightState.On ? LightState.Off : LightState.On;
+            string cmd = target == LightState.On ? "on" : "off";
+            SetTrayUi(target);
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                await _http.GetAsync($"{_baseUrl}/api/control?state={cmd}", cts.Token);
+            }
+            catch { }
+        }
+
         private void LoadConfig()
         {
             if (!File.Exists(_configPath)) return;
@@ -233,7 +254,6 @@ namespace SmartLight
         {
             uint oldMod = _modifiers;
             uint oldVk = _vk;
-
             UnregisterHotKey(_msgWindow.Handle, HOTKEY_ID);
             if (RegisterHotKey(_msgWindow.Handle, HOTKEY_ID, newMod, newVk))
             {
@@ -243,7 +263,6 @@ namespace SmartLight
                 _trayIcon.ContextMenuStrip.Items[0].Text = $"一键开关 ({GetHotkeyString(_modifiers, _vk)})";
                 return true;
             }
-
             RegisterHotKey(_msgWindow.Handle, HOTKEY_ID, oldMod, oldVk);
             return false;
         }
@@ -259,58 +278,7 @@ namespace SmartLight
             try { text += ((Keys)vk).ToString(); } catch { text += "Unknown"; }
             return text;
         }
-        #endregion
 
-        #region Network
-        private async void ToggleLight()
-        {
-            LightState target = _state == LightState.On ? LightState.Off : LightState.On;
-            string cmd = target == LightState.On ? "on" : "off";
-
-            // 先本地预更新（注意：设备没收到时会在下次轮询被校正回来）
-            SetTrayUi(target);
-            await SendRequestAsync(cmd);
-        }
-
-        private async Task SendRequestAsync(string cmd)
-        {
-            try
-            {
-                using var resp = await _http.GetAsync($"{_url}?{cmd}");
-                // 不在这里改状态，交给定时同步确认真实状态
-            }
-            catch { }
-        }
-
-        private async Task SyncStatusAsync()
-        {
-            try
-            {
-                using var resp = await _http.GetAsync($"{_url}?status");
-                if (!resp.IsSuccessStatusCode)
-                {
-                    SetTrayUi(LightState.Unknown);
-                    return;
-                }
-
-                string raw = await resp.Content.ReadAsStringAsync();
-                string status = raw.Trim();
-
-                if (status == "100")
-                    SetTrayUi(LightState.On);
-                else if (status == "0")
-                    SetTrayUi(LightState.Off);
-                else
-                    SetTrayUi(LightState.Unknown);
-            }
-            catch
-            {
-                SetTrayUi(LightState.Unknown);
-            }
-        }
-        #endregion
-
-        #region Settings Form
         private void ShowSettings()
         {
             using var form = new Form
@@ -397,20 +365,15 @@ namespace SmartLight
 
             form.ShowDialog();
         }
-        #endregion
 
         private void ExitApp()
         {
-            _syncTimer?.Stop();
-            _syncTimer?.Dispose();
-
+            _cts?.Cancel();
             UnregisterHotKey(_msgWindow.Handle, HOTKEY_ID);
             _msgWindow.DestroyHandle();
-
             _trayIcon.Visible = false;
             _trayIcon.Icon?.Dispose();
             _trayIcon.Dispose();
-
             Application.Exit();
         }
     }

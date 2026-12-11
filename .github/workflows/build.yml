@@ -1,25 +1,49 @@
-name: Build C# App
+name: Build WebLight Project
 
 on:
+  push:
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
-  build:
+  build-go:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Setup Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: '1.21'
+    - name: Build Go Server (ARMv7)
+      run: |
+        cd server
+        go mod tidy
+        CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w" -o weblight_arm main.go
+    - name: Package Go Server & Web
+      run: |
+        mkdir -p release
+        cp server/weblight_arm release/
+        cp web/index.html release/
+    - name: Upload Go Package
+      uses: actions/upload-artifact@v4
+      with:
+        name: WebLight-Server-Package
+        path: release/
+
+  build-csharp:
     runs-on: windows-latest
     steps:
-    - name: Checkout Code
-      uses: actions/checkout@v7
-
+    - uses: actions/checkout@v4
     - name: Setup .NET
-      uses: actions/setup-dotnet@v6
+      uses: actions/setup-dotnet@v4
       with:
-        dotnet-version: '10.0.x'
-
-    - name: Publish
-      run: dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true
-
-    - name: Upload Artifact
-      uses: actions/upload-artifact@v7
+        dotnet-version: '8.0.x'
+    - name: Publish C# Client
+      run: |
+        cd client
+        dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o publish
+    - name: Upload C# Client
+      uses: actions/upload-artifact@v4
       with:
-        name: SmartLight-Exe
-        path: bin/Release/net10.0-windows/win-x64/publish/
+        name: WebLight-Desktop-Client
+        path: client/publish/

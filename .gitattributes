@@ -1,0 +1,2 @@
+# 老手机的 sh 必须保持 LF，CRLF shebang 会导致 Android 无法执行
+*.sh text eol=lf

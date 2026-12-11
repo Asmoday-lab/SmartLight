@@ -1,0 +1,75 @@
+<html>
+<head>
+<meta charset="utf-8">
+<title>WebLight</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{font-family:system-ui;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:16px;background:#1e1e2f;-webkit-tap-highlight-color:transparent;}
+.card{width:100%;max-width:680px;background:rgba(255,255,255,.15);backdrop-filter:blur(15px);border-radius:32px;padding:32px 28px;box-shadow:0 25px 50px -12px rgba(0,0,0,.5);border:1px solid rgba(255,255,255,.2);}
+.head{display:flex;align-items:center;margin-bottom:32px;color:#fff}
+.title{font-size:2.2rem;font-weight:600}
+#status{margin-left:auto;font-size:1rem;opacity:.8;display:flex;align-items:center;gap:8px;}
+.dot{width:10px;height:10px;border-radius:50%;background:#f44336;transition:background .3s;}
+.dot.connected{background:#4CAF50;box-shadow:0 0 10px #4CAF50;}
+.row{display:flex;gap:14px}
+.btn{flex:1;background:rgba(255,255,255,.25);border-radius:24px;padding:28px;cursor:pointer;border:1px solid rgba(255,255,255,.25);transition:all .25s;font-size:1.4rem;font-weight:600;color:#fff;box-shadow:0 6px 16px rgba(0,0,0,.12);touch-action:manipulation;user-select:none;-webkit-user-select:none;}
+.btn:active{transform:scale(.93)}
+.btn.on{background:rgba(80,200,120,.55)}
+.btn.off{background:rgba(220,80,80,.55)}
+@media(max-width:480px){body{padding:12px}.card{padding:24px 18px;border-radius:24px}.head{margin-bottom:22px}.title{font-size:1.6rem}#status{font-size:.85rem}.row{gap:10px}.btn{padding:22px;font-size:1.15rem;border-radius:18px;min-height:72px}}
+</style>
+</head>
+<body>
+<div class="card">
+<div class="head">
+<div class="title">WebLight</div>
+<div id="status"><div class="dot" id="dot"></div><span id="statusText">连接中…</span></div>
+</div>
+<div class="row">
+<button id="btnOn" class="btn" onclick="go('on')">ON</button>
+<button id="btnOff" class="btn" onclick="go('off')">OFF</button>
+</div>
+</div>
+<script>
+  var dot = document.getElementById("dot");
+  var statusText = document.getElementById("statusText");
+  var btnOn = document.getElementById("btnOn");
+  var btnOff = document.getElementById("btnOff");
+
+  var evtSource = new EventSource("/sse");
+
+  evtSource.onopen = function() {
+    dot.className = "dot connected";
+    statusText.innerText = "在线";
+  };
+
+  evtSource.onmessage = function(event) {
+    var on = (event.data.trim() === "on");
+    statusText.innerText = on ? "已开启" : "已关闭";
+    btnOn.className = "btn" + (on ? " on" : "");
+    btnOff.className = "btn" + (on ? "" : " off");
+  };
+
+  evtSource.onerror = function() {
+    dot.className = "dot";
+    statusText.innerText = "重连中…";
+  };
+
+  function go(action) {
+    // 乐观 UI：瞬间改变颜色，不等后端返回
+    updateUI(action === 'on');
+    fetch('/api/control?state=' + action).catch(err => {
+        console.error("发送失败", err);
+    });
+  }
+
+  function updateUI(isOn) {
+    btnOn.className = "btn" + (isOn ? " on" : "");
+    btnOff.className = "btn" + (isOn ? "" : " off");
+    statusText.innerText = isOn ? "已开启" : "已关闭";
+  }
+</script>
+</body>
+</html>
