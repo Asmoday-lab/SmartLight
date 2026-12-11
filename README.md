@@ -27,7 +27,7 @@
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `WEBLIGHT_ADDR` | `:80` | 监听地址 |
-| `WEBLIGHT_STATIC_DIR` | `.` | 静态页面目录 |
+| `WEBLIGHT_STATIC_DIR` | 可执行文件所在目录 | 静态页面目录 |
 | `WEBLIGHT_TORCH_PATH` | `/sys/class/leds/flashlight/brightness` | 手电筒 sysfs 节点 |
 | `WEBLIGHT_ON_VALUE` | `100` | 开灯写入值（按机型调整） |
 | `WEBLIGHT_OFF_VALUE` | `0` | 关灯写入值 |

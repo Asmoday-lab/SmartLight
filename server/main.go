@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,9 +26,15 @@ type config struct {
 }
 
 func loadConfig() config {
+	// 默认从可执行文件所在目录读取 index.html，与开机脚本的 cwd 解耦。
+	// 旧设备（如 HM2014011）的 init 环境 cwd 通常是 /，不能依赖相对路径。
+	exeDir := "."
+	if exe, err := os.Executable(); err == nil {
+		exeDir = filepath.Dir(exe)
+	}
 	return config{
 		addr:      envOr("WEBLIGHT_ADDR", ":80"),
-		staticDir: envOr("WEBLIGHT_STATIC_DIR", "."),
+		staticDir: envOr("WEBLIGHT_STATIC_DIR", exeDir),
 		torchPath: envOr("WEBLIGHT_TORCH_PATH", "/sys/class/leds/flashlight/brightness"),
 		onValue:   envOr("WEBLIGHT_ON_VALUE", "100"),
 		offValue:  envOr("WEBLIGHT_OFF_VALUE", "0"),
