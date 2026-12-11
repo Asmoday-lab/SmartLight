@@ -149,7 +149,8 @@
 
   function connect() {
     if (source) source.close();
-    source = new EventSource("/sse");
+    // 相对路径：直连 / 下解析为 /sse，反代 /light/ 下解析为 /light/sse
+    source = new EventSource("sse");
 
     source.onopen = () => setConnection(true, "在线");
 
@@ -165,7 +166,7 @@
   async function control(state) {
     updateUI(state === "on"); // 乐观 UI
     try {
-      const response = await fetch(`/api/control?state=${encodeURIComponent(state)}`);
+      const response = await fetch(`api/control?state=${encodeURIComponent(state)}`);
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
     } catch (error) {
       console.error("发送控制指令失败", error);
