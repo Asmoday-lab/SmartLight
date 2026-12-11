@@ -1,109 +1,208 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
-const torchPath = "/sys/class/leds/flashlight/brightness"
+// config 集中所有可配置项，均由环境变量注入，便于不同机型/端口部署而无需重编译。
+type config struct {
+	addr      string // 监听地址
+	staticDir string // 静态文件目录
+	torchPath string // 手电筒 sysfs 节点
+	onValue   string // 开灯写入值
+	offValue  string // 关灯写入值
+}
 
-var (
-	clients   = make(map[chan string]bool)
-	clientsMu sync.Mutex
-)
+func loadConfig() config {
+	return config{
+		addr:      envOr("WEBLIGHT_ADDR", ":80"),
+		staticDir: envOr("WEBLIGHT_STATIC_DIR", "."),
+		torchPath: envOr("WEBLIGHT_TORCH_PATH", "/sys/class/leds/flashlight/brightness"),
+		onValue:   envOr("WEBLIGHT_ON_VALUE", "100"),
+		offValue:  envOr("WEBLIGHT_OFF_VALUE", "0"),
+	}
+}
 
-func getTorchStatus() string {
-	data, err := os.ReadFile(torchPath)
-	if err == nil && strings.TrimSpace(string(data)) != "0" {
+func envOr(key, fallback string) string {
+	if value, ok := os.LookupEnv(key); ok && strings.TrimSpace(value) != "" {
+		return value
+	}
+	return fallback
+}
+
+// server 持有配置与 SSE 客户端集合，替代原来的全局变量。
+type server struct {
+	cfg         config
+	log         *log.Logger
+	mu          sync.Mutex
+	subscribers map[chan string]struct{}
+}
+
+func newServer(cfg config, logger *log.Logger) *server {
+	return &server{cfg: cfg, log: logger, subscribers: make(map[chan string]struct{})}
+}
+
+// torchOn 判断当前亮度是否代表"开"。
+func (s *server) torchOn() bool {
+	data, err := os.ReadFile(s.cfg.torchPath)
+	if err != nil {
+		s.log.Printf("读取手电筒状态失败: %v", err)
+		return false
+	}
+	return strings.TrimSpace(string(data)) != s.cfg.offValue
+}
+
+func (s *server) status() string {
+	if s.torchOn() {
 		return "on"
 	}
 	return "off"
 }
 
-func setTorch(state string) {
-	val := "0"
+func (s *server) setTorch(state string) error {
+	value := s.cfg.offValue
 	if state == "on" {
-		val = "100" // 根据你的红米1S实际情况
+		value = s.cfg.onValue
 	}
-	_ = os.WriteFile(torchPath, []byte(val), 0644)
+	if err := os.WriteFile(s.cfg.torchPath, []byte(value), 0o644); err != nil {
+		return fmt.Errorf("写入手电筒状态失败: %w", err)
+	}
+	return nil
 }
 
-func broadcastStatus() {
-	status := getTorchStatus()
-	clientsMu.Lock()
-	for ch := range clients {
+func (s *server) subscribe() chan string {
+	ch := make(chan string, 1)
+	s.mu.Lock()
+	s.subscribers[ch] = struct{}{}
+	s.mu.Unlock()
+	return ch
+}
+
+func (s *server) unsubscribe(ch chan string) {
+	s.mu.Lock()
+	delete(s.subscribers, ch)
+	s.mu.Unlock()
+}
+
+func (s *server) broadcast(status string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for ch := range s.subscribers {
 		select {
 		case ch <- status:
-		default:
+		default: // 客户端处理慢则跳过，避免阻塞控制请求
 		}
 	}
-	clientsMu.Unlock()
 }
 
-func sseHandler(w http.ResponseWriter, r *http.Request) {
+// sseHandler 保持长连接，推送状态变化。
+func (s *server) sseHandler(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "Streaming unsupported!", http.StatusInternalServerError)
-		return
-	}
+	ch := s.subscribe()
+	defer s.unsubscribe(ch)
 
-	ch := make(chan string)
-	clientsMu.Lock()
-	clients[ch] = true
-	clientsMu.Unlock()
-
-	defer func() {
-		clientsMu.Lock()
-		delete(clients, ch)
-		clientsMu.Unlock()
-		close(ch)
-	}()
-
-	fmt.Fprintf(w, "data: %s\n\n", getTorchStatus())
+	fmt.Fprintf(w, "data: %s\n\n", s.status())
 	flusher.Flush()
 
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case msg := <-ch:
-			fmt.Fprintf(w, "data: %s\n\n", msg)
+		case status := <-ch:
+			fmt.Fprintf(w, "data: %s\n\n", status)
 			flusher.Flush()
 		}
 	}
 }
 
-func controlHandler(w http.ResponseWriter, r *http.Request) {
+// controlHandler 处理 /api/control?state=on|off，无 state 时仅返回当前状态。
+func (s *server) controlHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	state := r.URL.Query().Get("state")
-	if state == "on" || state == "off" {
-		setTorch(state)
-		broadcastStatus()
+	w.Header().Set("Cache-Control", "no-store")
+
+	switch state := r.URL.Query().Get("state"); state {
+	case "on", "off":
+		if err := s.setTorch(state); err != nil {
+			s.log.Print(err)
+			http.Error(w, "control failed", http.StatusInternalServerError)
+			return
+		}
+		s.broadcast(s.status())
+	case "":
+		// 查询当前状态
+	default:
+		http.Error(w, "invalid state", http.StatusBadRequest)
+		return
 	}
-	fmt.Fprintf(w, getTorchStatus())
+
+	fmt.Fprint(w, s.status())
+}
+
+func (s *server) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /sse", s.sseHandler)
+	mux.HandleFunc("GET /api/control", s.controlHandler)
+	mux.Handle("/", http.FileServer(http.Dir(s.cfg.staticDir)))
+	return mux
 }
 
 func main() {
-	// 静态文件服务 (托管同目录下的 index.html)
-	http.Handle("/", http.FileServer(http.Dir(".")))
-	http.HandleFunc("/sse", sseHandler)
-	http.HandleFunc("/api/control", controlHandler)
-
-	server := &http.Server{
-		Addr:         ":80", // 使用 80 端口
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 0, // SSE 必须为 0
+	cfg := loadConfig()
+	logger := log.New(os.Stdout, "weblight: ", log.LstdFlags)
+	if _, err := strconv.Atoi(cfg.onValue); err != nil {
+		logger.Printf("提示: WEBLIGHT_ON_VALUE=%q 非数字，部分机型可能不生效", cfg.onValue)
 	}
-	fmt.Println("WebLight Server running on port 80")
-	log.Fatal(server.ListenAndServe())
+	srv := newServer(cfg, logger)
+
+	httpServer := &http.Server{
+		Addr:              cfg.addr,
+		Handler:           srv.routes(),
+		ReadHeaderTimeout: 10 * time.Second,
+		// WriteTimeout 必须为 0，否则 SSE 长连接会被切断
+	}
+
+	// 优雅关闭：收到 SIGINT/SIGTERM 时给在途连接 5 秒收尾
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Printf("WebLight 启动于 %s（手电筒节点 %s）", cfg.addr, cfg.torchPath)
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+	}()
+
+	select {
+	case err := <-errCh:
+		logger.Fatalf("服务异常退出: %v", err)
+	case <-ctx.Done():
+		logger.Print("正在关闭…")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+			logger.Printf("关闭失败: %v", err)
+		}
+	}
 }

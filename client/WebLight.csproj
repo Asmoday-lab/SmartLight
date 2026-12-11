@@ -3,20 +3,19 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
-    <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
+    <UseWindowsForms>true</UseWindowsForms>
     <ApplicationIcon>light.ico</ApplicationIcon>
 
-    <!-- 单文件自包含发布配置，统一收敛到 csproj，命令行只需 dotnet publish -->
+    <!-- framework-dependent 单文件：exe ~1MB，目标机需装 .NET 10 Desktop Runtime -->
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
-    <SelfContained>true</SelfContained>
+    <SelfContained>false</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
 
-    <!-- 体积优化（WinForms 不支持 IL 裁剪，故用单文件内部压缩 + 其它精简项） -->
-    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <!-- 精简发布产物，WinForms 不支持 IL 裁剪故不开 PublishTrimmed -->
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
-    <InvariantGlobalization>true</InvariantGlobalization>
     <SatelliteResourceLanguages>zh-Hans;en</SatelliteResourceLanguages>
   </PropertyGroup>
 </Project>

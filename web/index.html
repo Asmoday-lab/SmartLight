@@ -1,75 +1,184 @@
-<html>
+<!doctype html>
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <title>WebLight</title>
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <style>
-*{box-sizing:border-box}
-html,body{margin:0;height:100%}
-body{font-family:system-ui;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:16px;background:#1e1e2f;-webkit-tap-highlight-color:transparent;}
-.card{width:100%;max-width:680px;background:rgba(255,255,255,.15);backdrop-filter:blur(15px);border-radius:32px;padding:32px 28px;box-shadow:0 25px 50px -12px rgba(0,0,0,.5);border:1px solid rgba(255,255,255,.2);}
-.head{display:flex;align-items:center;margin-bottom:32px;color:#fff}
-.title{font-size:2.2rem;font-weight:600}
-#status{margin-left:auto;font-size:1rem;opacity:.8;display:flex;align-items:center;gap:8px;}
-.dot{width:10px;height:10px;border-radius:50%;background:#f44336;transition:background .3s;}
-.dot.connected{background:#4CAF50;box-shadow:0 0 10px #4CAF50;}
-.row{display:flex;gap:14px}
-.btn{flex:1;background:rgba(255,255,255,.25);border-radius:24px;padding:28px;cursor:pointer;border:1px solid rgba(255,255,255,.25);transition:all .25s;font-size:1.4rem;font-weight:600;color:#fff;box-shadow:0 6px 16px rgba(0,0,0,.12);touch-action:manipulation;user-select:none;-webkit-user-select:none;}
-.btn:active{transform:scale(.93)}
-.btn.on{background:rgba(80,200,120,.55)}
-.btn.off{background:rgba(220,80,80,.55)}
-@media(max-width:480px){body{padding:12px}.card{padding:24px 18px;border-radius:24px}.head{margin-bottom:22px}.title{font-size:1.6rem}#status{font-size:.85rem}.row{gap:10px}.btn{padding:22px;font-size:1.15rem;border-radius:18px;min-height:72px}}
+  :root {
+    color-scheme: dark;
+    --bg: #1e1e2f;
+    --card-bg: rgba(255, 255, 255, .15);
+    --card-border: rgba(255, 255, 255, .2);
+    --text: #fff;
+    --on: rgba(80, 200, 120, .55);
+    --off: rgba(220, 80, 80, .55);
+    --dot-off: #f44336;
+    --dot-on: #4caf50;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    min-height: 100dvh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    background: var(--bg);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .card {
+    width: 100%;
+    max-width: 680px;
+    background: var(--card-bg);
+    backdrop-filter: blur(15px);
+    -webkit-backdrop-filter: blur(15px);
+    border-radius: 32px;
+    padding: 32px 28px;
+    box-shadow: 0 25px 50px -12px rgba(0, 0, 0, .5);
+    border: 1px solid var(--card-border);
+  }
+
+  .head {
+    display: flex;
+    align-items: center;
+    margin-bottom: 32px;
+    color: var(--text);
+  }
+
+  .title { font-size: 2.2rem; font-weight: 600; }
+
+  .status {
+    margin-left: auto;
+    font-size: 1rem;
+    opacity: .85;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--dot-off);
+    transition: background .3s, box-shadow .3s;
+  }
+
+  .dot.connected {
+    background: var(--dot-on);
+    box-shadow: 0 0 10px var(--dot-on);
+  }
+
+  .row { display: flex; gap: 14px; }
+
+  .btn {
+    flex: 1;
+    background: rgba(255, 255, 255, .25);
+    border-radius: 24px;
+    padding: 28px;
+    cursor: pointer;
+    border: 1px solid var(--card-border);
+    transition: background .25s, transform .1s;
+    font-size: 1.4rem;
+    font-weight: 600;
+    color: var(--text);
+    box-shadow: 0 6px 16px rgba(0, 0, 0, .12);
+    touch-action: manipulation;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .btn:active { transform: scale(.93); }
+  .btn.on { background: var(--on); }
+  .btn.off { background: var(--off); }
+  .btn:focus-visible { outline: 2px solid var(--text); outline-offset: 3px; }
+
+  @media (max-width: 480px) {
+    body { padding: 12px; }
+    .card { padding: 24px 18px; border-radius: 24px; }
+    .head { margin-bottom: 22px; }
+    .title { font-size: 1.6rem; }
+    .status { font-size: .85rem; }
+    .row { gap: 10px; }
+    .btn { padding: 22px; font-size: 1.15rem; border-radius: 18px; min-height: 72px; }
+  }
 </style>
 </head>
 <body>
-<div class="card">
-<div class="head">
-<div class="title">WebLight</div>
-<div id="status"><div class="dot" id="dot"></div><span id="statusText">连接中…</span></div>
-</div>
-<div class="row">
-<button id="btnOn" class="btn" onclick="go('on')">ON</button>
-<button id="btnOff" class="btn" onclick="go('off')">OFF</button>
-</div>
-</div>
+  <main class="card">
+    <div class="head">
+      <div class="title">WebLight</div>
+      <div class="status" role="status" aria-live="polite">
+        <span class="dot" id="dot" aria-hidden="true"></span>
+        <span id="statusText">连接中…</span>
+      </div>
+    </div>
+    <div class="row">
+      <button id="btnOn" class="btn" type="button">ON</button>
+      <button id="btnOff" class="btn" type="button">OFF</button>
+    </div>
+  </main>
+
 <script>
-  var dot = document.getElementById("dot");
-  var statusText = document.getElementById("statusText");
-  var btnOn = document.getElementById("btnOn");
-  var btnOff = document.getElementById("btnOff");
+(() => {
+  "use strict";
 
-  var evtSource = new EventSource("/sse");
-
-  evtSource.onopen = function() {
-    dot.className = "dot connected";
-    statusText.innerText = "在线";
+  const dot = document.getElementById("dot");
+  const statusText = document.getElementById("statusText");
+  const buttons = {
+    on: document.getElementById("btnOn"),
+    off: document.getElementById("btnOff")
   };
 
-  evtSource.onmessage = function(event) {
-    var on = (event.data.trim() === "on");
-    statusText.innerText = on ? "已开启" : "已关闭";
-    btnOn.className = "btn" + (on ? " on" : "");
-    btnOff.className = "btn" + (on ? "" : " off");
-  };
-
-  evtSource.onerror = function() {
-    dot.className = "dot";
-    statusText.innerText = "重连中…";
-  };
-
-  function go(action) {
-    // 乐观 UI：瞬间改变颜色，不等后端返回
-    updateUI(action === 'on');
-    fetch('/api/control?state=' + action).catch(err => {
-        console.error("发送失败", err);
-    });
-  }
+  let source = null;
 
   function updateUI(isOn) {
-    btnOn.className = "btn" + (isOn ? " on" : "");
-    btnOff.className = "btn" + (isOn ? "" : " off");
-    statusText.innerText = isOn ? "已开启" : "已关闭";
+    buttons.on.classList.toggle("on", isOn);
+    buttons.off.classList.toggle("off", !isOn);
+    statusText.textContent = isOn ? "已开启" : "已关闭";
   }
+
+  function setConnection(connected, text) {
+    dot.classList.toggle("connected", connected);
+    statusText.textContent = text;
+  }
+
+  function connect() {
+    if (source) source.close();
+    source = new EventSource("/sse");
+
+    source.onopen = () => setConnection(true, "在线");
+
+    source.onmessage = (event) => {
+      const state = String(event.data).trim();
+      if (state === "on" || state === "off") updateUI(state === "on");
+    };
+
+    // EventSource 自带指数退避重连，这里只更新 UI
+    source.onerror = () => setConnection(false, "重连中…");
+  }
+
+  async function control(state) {
+    updateUI(state === "on"); // 乐观 UI
+    try {
+      const response = await fetch(`/api/control?state=${encodeURIComponent(state)}`);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    } catch (error) {
+      console.error("发送控制指令失败", error);
+      setConnection(false, "发送失败，重连中…");
+    }
+  }
+
+  buttons.on.addEventListener("click", () => control("on"));
+  buttons.off.addEventListener("click", () => control("off"));
+  window.addEventListener("pagehide", () => source && source.close());
+
+  connect();
+})();
 </script>
 </body>
 </html>
