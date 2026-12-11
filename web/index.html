@@ -92,6 +92,15 @@
     -webkit-user-select: none;
   }
 
+  /* PC 端鼠标悬停浮起 + 光效（仅支持 hover 的设备生效，触屏不触发） */
+  @media (hover: hover) {
+    .btn:hover {
+      background: rgba(255, 255, 255, .4);
+      border-color: rgba(255, 255, 255, .5);
+      transform: translateY(-3px);
+      box-shadow: 0 16px 30px -8px rgba(0, 0, 0, .3);
+    }
+  }
   .btn:active { transform: scale(.93); }
   .btn.on { background: var(--on); }
   .btn.off { background: var(--off); }
