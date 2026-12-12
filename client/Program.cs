@@ -175,6 +175,47 @@ internal static class NativeMethods
 }
 
 /// <summary>
+/// 修饰键状态机。低级键盘钩子里 <c>GetAsyncKeyState</c> 对「刚按下的修饰键」有竞态：
+/// 回调触发时异步键状态可能还没更新，返回 0，于是 Ctrl+K 只录到 K。
+/// 这里自己按 KeyDown/KeyUp 维护，钩子与热键匹配共用。
+/// </summary>
+internal sealed class ModifierTracker
+{
+    private bool _ctrl;
+    private bool _alt;
+    private bool _shift;
+    private bool _win;
+
+    public uint Value =>
+        (_ctrl ? NativeMethods.ModCtrl : 0) |
+        (_alt ? NativeMethods.ModAlt : 0) |
+        (_shift ? NativeMethods.ModShift : 0) |
+        (_win ? NativeMethods.ModWin : 0);
+
+    public void Track(uint vk, bool down)
+    {
+        switch (vk)
+        {
+            case 0x11u or 0xA2u or 0xA3u: _ctrl = down; break;
+            case 0x12u or 0xA4u or 0xA5u: _alt = down; break;
+            case 0x10u or 0xA0u or 0xA1u: _shift = down; break;
+            case NativeMethods.VkLWin or NativeMethods.VkRWin: _win = down; break;
+        }
+    }
+
+    public void Reset() => _ctrl = _alt = _shift = _win = false;
+
+    /// <summary>安装钩子前用系统状态打底（此时不在钩子回调里，GetAsyncKeyState 可靠）。</summary>
+    public void Seed()
+    {
+        _ctrl = HotkeyWindow.Down(NativeMethods.VkCtrl);
+        _alt = HotkeyWindow.Down(NativeMethods.VkMenu);
+        _shift = HotkeyWindow.Down(NativeMethods.VkShift);
+        _win = HotkeyWindow.Down(NativeMethods.VkLWin) || HotkeyWindow.Down(NativeMethods.VkRWin);
+    }
+}
+
+/// <summary>
 /// 全局热键宿主。两条路径：
 /// 1) <c>RegisterHotKey</c>：系统级注册，零副作用，Ctrl/Alt/Shift/Win + 任意键都能直接工作；
 /// 2) 注册失败时（组合被别的程序占用、或 Windows 不认可该组合）回退到常驻低级键盘钩子，
@@ -187,6 +228,8 @@ internal sealed class HotkeyWindow : NativeWindow
 
     private NativeMethods.LowLevelKeyboardProc? _callback;
     private IntPtr _hook;
+    private readonly ModifierTracker _tracker = new();
+
     private uint _modifiers;
     private uint _virtualKey;
     private bool _held; // 钩子路径下防止按住不放连续触发
@@ -226,9 +269,17 @@ internal sealed class HotkeyWindow : NativeWindow
         }
 
         // 系统注册被拒：改用钩子精确匹配，组合仍可生效。
+        // 单文件发布时 GetModuleHandle(null) 拿到的是 apphost，不含托管代码，
+        // 钩子会装不上；低级钩子在本进程内用 IntPtr.Zero 即可。
         _callback ??= OnKey;
+        _tracker.Reset();
+        _tracker.Seed();
         _hook = NativeMethods.SetWindowsHookEx(
-            NativeMethods.WhKeyboardLl, _callback, NativeMethods.GetModuleHandle(null), 0);
+            NativeMethods.WhKeyboardLl, _callback, IntPtr.Zero, 0);
+        if (_hook == IntPtr.Zero)
+            _hook = NativeMethods.SetWindowsHookEx(
+                NativeMethods.WhKeyboardLl, _callback, NativeMethods.GetModuleHandle(null), 0);
+
         ViaHook = _hook != IntPtr.Zero;
         return ViaHook;
     }
@@ -254,38 +305,22 @@ internal sealed class HotkeyWindow : NativeWindow
 
         if (message is NativeMethods.WmKeyDown or NativeMethods.WmSysKeyDown)
         {
-            if (vk == _virtualKey && !_held && ModifiersMatch())
+            _tracker.Track(vk, true);
+            // 修饰键集合必须与配置完全一致，避免 Ctrl+K 把 Ctrl+Shift+K 也吃掉。
+            if (vk == _virtualKey && !_held && _tracker.Value == _modifiers)
             {
                 _held = true;
                 _context.OnHotkeyPressed();
                 return (IntPtr)1; // 吞掉，避免组合键继续传给前台窗口
             }
         }
-        else if ((message is NativeMethods.WmKeyUp or NativeMethods.WmSysKeyUp) && vk == _virtualKey)
+        else if (message is NativeMethods.WmKeyUp or NativeMethods.WmSysKeyUp)
         {
-            _held = false;
+            _tracker.Track(vk, false);
+            if (vk == _virtualKey) _held = false;
         }
 
         return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
-    }
-
-    /// <summary>修饰键集合必须与配置完全一致，避免 Ctrl+K 把 Ctrl+Shift+K 也吃掉。</summary>
-    private bool ModifiersMatch()
-    {
-        if ((_modifiers & NativeMethods.ModCtrl) != 0 && !Down(NativeMethods.VkCtrl)) return false;
-        if ((_modifiers & NativeMethods.ModAlt) != 0 && !Down(NativeMethods.VkMenu)) return false;
-        if ((_modifiers & NativeMethods.ModShift) != 0 && !Down(NativeMethods.VkShift)) return false;
-        if ((_modifiers & NativeMethods.ModWin) != 0 &&
-            !Down(NativeMethods.VkLWin) && !Down(NativeMethods.VkRWin)) return false;
-
-        // 没配置的修饰键此刻按着，说明是另一个组合，不触发。
-        // 组合里没有修饰键（如 F12）时，同样不允许夹带 Ctrl/Alt/Shift/Win。
-        if ((_modifiers & NativeMethods.ModCtrl) == 0 && Down(NativeMethods.VkCtrl)) return false;
-        if ((_modifiers & NativeMethods.ModAlt) == 0 && Down(NativeMethods.VkMenu)) return false;
-        if ((_modifiers & NativeMethods.ModShift) == 0 && Down(NativeMethods.VkShift)) return false;
-        if ((_modifiers & NativeMethods.ModWin) == 0 &&
-            (Down(NativeMethods.VkLWin) || Down(NativeMethods.VkRWin))) return false;
-        return true;
     }
 
     internal static bool Down(uint vk) => (NativeMethods.GetAsyncKeyState((int)vk) & 0x8000) != 0;
@@ -312,6 +347,7 @@ internal sealed class HotkeyRecorder : IDisposable
     private const uint VkEscape = 0x1B;
 
     private readonly NativeMethods.LowLevelKeyboardProc _callback;
+    private readonly ModifierTracker _tracker = new();
     private IntPtr _hook;
     private bool _capturing;
 
@@ -331,9 +367,19 @@ internal sealed class HotkeyRecorder : IDisposable
     public bool Begin()
     {
         _capturing = true;
+        _tracker.Reset();
+        _tracker.Seed();
+
         if (_hook == IntPtr.Zero)
+        {
+            // 单文件发布时 GetModuleHandle(null) 是 apphost，不含托管代码，钩子装不上；
+            // 进程内低级钩子用 IntPtr.Zero 才是正确写法，失败再退回模块句柄。
             _hook = NativeMethods.SetWindowsHookEx(
-                NativeMethods.WhKeyboardLl, _callback, NativeMethods.GetModuleHandle(null), 0);
+                NativeMethods.WhKeyboardLl, _callback, IntPtr.Zero, 0);
+            if (_hook == IntPtr.Zero)
+                _hook = NativeMethods.SetWindowsHookEx(
+                    NativeMethods.WhKeyboardLl, _callback, NativeMethods.GetModuleHandle(null), 0);
+        }
 
         if (_hook == IntPtr.Zero)
             Logger.Warn("键盘钩子安装失败：可录 Ctrl/Alt/Shift 组合，Win 组合与系统级按键录不到");
@@ -373,25 +419,24 @@ internal sealed class HotkeyRecorder : IDisposable
 
     private IntPtr OnKey(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0 &&
-            wParam.ToInt32() is NativeMethods.WmKeyDown or NativeMethods.WmSysKeyDown)
+        if (nCode < 0)
+            return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
+
+        var message = wParam.ToInt32();
+        var vk = (uint)Marshal.ReadInt32(lParam); // KBDLLHOOKSTRUCT.vkCode 位于偏移 0
+
+        if (message is NativeMethods.WmKeyDown or NativeMethods.WmSysKeyDown)
         {
-            var vk = (uint)Marshal.ReadInt32(lParam); // KBDLLHOOKSTRUCT.vkCode 位于偏移 0
-            if (TryCapture(vk, CurrentModifiers()))
+            _tracker.Track(vk, true);
+            if (TryCapture(vk, _tracker.Value))
                 return (IntPtr)1; // 吞掉，别让按键漏到下面的窗口
         }
-        return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
-    }
+        else if (message is NativeMethods.WmKeyUp or NativeMethods.WmSysKeyUp)
+        {
+            _tracker.Track(vk, false);
+        }
 
-    internal static uint CurrentModifiers()
-    {
-        var modifiers = 0u;
-        if (HotkeyWindow.Down(NativeMethods.VkCtrl)) modifiers |= NativeMethods.ModCtrl;
-        if (HotkeyWindow.Down(NativeMethods.VkMenu)) modifiers |= NativeMethods.ModAlt;
-        if (HotkeyWindow.Down(NativeMethods.VkShift)) modifiers |= NativeMethods.ModShift;
-        if (HotkeyWindow.Down(NativeMethods.VkLWin) || HotkeyWindow.Down(NativeMethods.VkRWin))
-            modifiers |= NativeMethods.ModWin;
-        return modifiers;
+        return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
     }
 
     private void DetachHook()
@@ -959,6 +1004,7 @@ internal sealed class LightContext : ApplicationContext
         {
             newModifiers = modifiers;
             newVirtualKey = virtualKey;
+            Logger.Info($"录制到组合键：vk=0x{virtualKey:X2} mods=0x{modifiers:X} → {FormatHotkey(modifiers, virtualKey)}");
             EndCapture();
             keyLabel.Text = $"快捷键：{FormatHotkey(modifiers, virtualKey)}";
         };
