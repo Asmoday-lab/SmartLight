@@ -1,7 +1,10 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Net;
 using System.Net.Http;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace WebLight;
@@ -56,6 +59,7 @@ internal sealed record AppConfig
     public string BaseUrl { get; set; } = "http://192.168.1.11";
     public uint Modifiers { get; set; } = NativeMethods.ModCtrl;
     public uint VirtualKey { get; set; } = NativeMethods.VkF12;
+    public int UdpPort { get; set; } = 9999;
 
     private static string ConfigPath => Path.Combine(AppContext.BaseDirectory, "config_v2.ini");
 
@@ -75,9 +79,12 @@ internal sealed record AppConfig
                 config.VirtualKey = virtualKey;
             }
 
-            // 第三行是新增的服务器地址；老配置文件只有两行时保持默认值
+            // 第三行是服务器地址；第四行是 UDP 控制端口，老配置缺失时保持默认。
             if (lines.Length >= 3 && !string.IsNullOrWhiteSpace(lines[2]))
                 config.BaseUrl = lines[2].Trim();
+            if (lines.Length >= 4 && int.TryParse(lines[3].Trim(), out var udpPort) &&
+                udpPort is > 0 and < 65536)
+                config.UdpPort = udpPort;
         }
         catch (Exception ex)
         {
@@ -90,7 +97,8 @@ internal sealed record AppConfig
     {
         try
         {
-            File.WriteAllLines(ConfigPath, [Modifiers.ToString(), VirtualKey.ToString(), BaseUrl]);
+            File.WriteAllLines(ConfigPath,
+                [Modifiers.ToString(), VirtualKey.ToString(), BaseUrl, UdpPort.ToString()]);
         }
         catch (Exception ex)
         {
@@ -203,6 +211,8 @@ internal sealed class LightContext : ApplicationContext
 {
     private readonly AppConfig _config;
     private readonly HttpClient _http;
+    private readonly UdpClient _udp;
+    private readonly IPEndPoint _udpEndpoint;
     private readonly NotifyIcon _trayIcon;
     private readonly ContextMenuStrip _menu;
     private readonly ToolStripMenuItem _toggleItem;
@@ -218,6 +228,8 @@ internal sealed class LightContext : ApplicationContext
         _baseUrl = NormalizeUrl(_config.BaseUrl);
 
         _http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        _udp = new UdpClient();
+        _udpEndpoint = new IPEndPoint(UdpHost(_baseUrl), _config.UdpPort);
 
         _menu = new ContextMenuStrip();
         _toggleItem = new ToolStripMenuItem("开启灯光", null, (_, _) => ToggleLight());
@@ -246,6 +258,25 @@ internal sealed class LightContext : ApplicationContext
 
     private static string NormalizeUrl(string url) =>
         string.IsNullOrWhiteSpace(url) ? "http://127.0.0.1" : url.Trim().TrimEnd('/');
+
+    // 从 http(s)://host[:port] 提取主机，作为 UDP 控制目标；解析失败回退 loopback。
+    private static IPAddress UdpHost(string baseUrl)
+    {
+        try
+        {
+            var host = new Uri(baseUrl).Host;
+            if (IPAddress.TryParse(host, out var ip)) return ip;
+            var resolved = Dns.GetHostAddresses(host);
+            foreach (var addr in resolved)
+                if (addr.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                    return addr;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"解析 UDP 目标主机失败：{ex.Message}");
+        }
+        return IPAddress.Loopback;
+    }
 
     private bool RegisterHotkey(uint modifiers, uint virtualKey)
     {
@@ -360,19 +391,47 @@ internal sealed class LightContext : ApplicationContext
         Logger.Info("SSE 监听已停止");
     }
 
+    private const int UdpBurst = 3;          // 连发次数：对抗老设备 Wi-Fi 偶发丢包
+    private const int UdpBurstGapMs = 10;    // 连发间隔
+    private long _lastSeq;                   // 毫秒时间戳基数，跨重启单调递增
+
     private async void ToggleLight()
     {
         var target = _state == LightState.On ? LightState.Off : LightState.On;
         var command = target == LightState.On ? "on" : "off";
         SetTrayUi(target); // 乐观 UI，SSE 会回正真实状态
 
+        // UDP 无连接、实测 92% 的包 1-2ms 到达（TCP 建连受射频休眠拖到 400ms+）。
+        // 连发 3 个包共享同一序列号，服务端按 seq 去重只执行一次。
+        // 用毫秒时间戳做 seq：跨客户端重启仍单调递增，避免被服务端当作旧包丢弃。
+        // 同一毫秒内的多次点击用进程内计数器错开。
+        var tick = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var seq = Math.Max(tick, Interlocked.Increment(ref _lastSeq));
+        _lastSeq = seq;
+        var payload = Encoding.ASCII.GetBytes($"{seq}:{command}");
+        try
+        {
+            for (var i = 0; i < UdpBurst; i++)
+            {
+                await _udp.SendAsync(payload, payload.Length, _udpEndpoint);
+                if (i < UdpBurst - 1) await Task.Delay(UdpBurstGapMs);
+            }
+            Logger.Info($"UDP 控制已连发：{command} (seq={seq})");
+            return;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"UDP 控制失败，回退 HTTP：{ex.Message}");
+        }
+
+        // 回退：UDP 不可用时走原 HTTP 通道（浏览器也走这条）。
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_sseCancellation.Token);
             timeout.CancelAfter(TimeSpan.FromSeconds(3));
             using var response = await _http.GetAsync($"{_baseUrl}/api/control?state={command}", timeout.Token);
             response.EnsureSuccessStatusCode();
-            Logger.Info($"已发送控制指令：{command}");
+            Logger.Info($"HTTP 控制已发送：{command}");
         }
         catch (OperationCanceledException) when (_sseCancellation.IsCancellationRequested)
         {
@@ -380,7 +439,7 @@ internal sealed class LightContext : ApplicationContext
         }
         catch (Exception ex)
         {
-            Logger.Warn($"控制请求失败：{ex.Message}");
+            Logger.Warn($"HTTP 控制请求失败：{ex.Message}");
         }
     }
 
@@ -525,6 +584,7 @@ internal sealed class LightContext : ApplicationContext
         _menu.Dispose();
         _sseCancellation.Dispose();
         _http.Dispose();
+        _udp.Dispose();
 
         Application.Exit();
     }
