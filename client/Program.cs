@@ -663,7 +663,6 @@ internal sealed class LightContext : ApplicationContext
     // 菜单里直接显示当前生效的快捷键，用户不必打开设置就能确认热键状态。
     private void UpdateSettingsText() =>
         _settingsItem.Text = $"设置…（当前 {FormatHotkey(_activeModifiers, _activeVirtualKey)}）";
-    }
 
     public void OnHotkeyPressed() => ToggleLight();
 
