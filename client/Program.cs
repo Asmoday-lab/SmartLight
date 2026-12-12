@@ -14,7 +14,17 @@ internal static class Program
     static void Main()
     {
         ApplicationConfiguration.Initialize();
-        Application.Run(new LightContext());
+        try
+        {
+            Application.Run(new LightContext());
+        }
+        catch (Exception ex)
+        {
+            // 构造函数里抛异常时代码跑在消息循环之外，WinForms 不会弹窗，只剩系统事件日志。
+            // 先落盘再上抛，至少 weblight.log 里能看到原因。
+            Logger.Warn($"程序异常退出: {ex}");
+            throw;
+        }
     }
 }
 
@@ -273,14 +283,21 @@ internal static class BulbIcon
                 Color.FromArgb(100, 180, 180, 180))
         };
 
-        // 外圈柔光
-        using (var path = new GraphicsPath())
-        using (var brush = new PathGradientBrush(path))
+        // 外圈柔光。PathGradientBrush 必须用非空路径构造，空路径 GDI+ 会抛
+        // ExternalException(0x8000FFFF) —— 先 AddEllipse 再建刷。
+        // 柔光纯属装饰，画不出来也不能拖垮整个托盘程序。
+        try
         {
+            using var path = new GraphicsPath();
             path.AddEllipse(2, 2, size - 4, size - 4);
+            using var brush = new PathGradientBrush(path);
             brush.CenterColor = glow;
             brush.SurroundColors = [Color.Transparent];
             graphics.FillPath(brush, path);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"绘制图标柔光失败: {ex.Message}");
         }
 
         // 灯泡主体 + 灯颈
