@@ -2,7 +2,7 @@
 
 **把闲置的旧安卓手机变成一盏可以用浏览器和电脑托盘控制的灯。**
 
-[![Build](https://github.com/Asmoday-lab/SmartLight/actions/workflows/build.yml/badge.svg)](https://github.com/Asmoday-lab/SmartLight/actions/workflows/build.yml)
+[![Build](https://github.com/Asmoday-lab/WebLight/actions/workflows/build.yml/badge.svg)](https://github.com/Asmoday-lab/WebLight/actions/workflows/build.yml)
 ![Go](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)
 ![.NET](https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet&logoColor=white)
 ![Server](https://img.shields.io/badge/Server-ARMv7%20Linux-lightgrey)
@@ -172,6 +172,6 @@ cd client && dotnet publish -c Release -o publish
 
 ## 说明
 
-仓库名 `SmartLight`，程序名 `WebLight`，两个名字指的是同一个东西。
+仓库原名 `SmartLight`，2026-12 起统一为 `WebLight`，旧地址会自动跳转过来。
 
 如果它刚好也点亮了你的抽屉，欢迎点个 Star，或者把机型适配的 sysfs 路径提上来。
