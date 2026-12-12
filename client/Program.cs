@@ -172,6 +172,23 @@ internal static class NativeMethods
 }
 
 /// <summary>
+/// 键码归一化。物理键盘和 SendInput 报告修饰键时带左右区分（左 Ctrl=0xA2、右 Ctrl=0xA3），
+/// 而旧配置和常规写法是通用码（Ctrl=0x11）。不归一化会导致：
+/// 录了左 Ctrl 换右手就不灵；旧三行配置升级后热键直接失效。
+/// </summary>
+internal static class KeyCode
+{
+    public static uint Normalize(uint vk) => vk switch
+    {
+        0xA0 or 0xA1 => 0x10,       // 左/右 Shift → Shift
+        0xA2 or 0xA3 => 0x11,       // 左/右 Ctrl  → Ctrl
+        0xA4 or 0xA5 => 0x12,       // 左/右 Alt   → Alt
+        NativeMethods.VkLWin or NativeMethods.VkRWin => NativeMethods.VkLWin, // 左/右 Win → Win
+        _ => vk
+    };
+}
+
+/// <summary>
 /// 全局热键监听。常驻低级键盘钩子维护「当前按下的键集合」，
 /// 集合与配置完全一致（顺序无关）时触发。
 /// 之所以不用 RegisterHotKey：它只认「修饰键 + 单个主键」，
@@ -195,7 +212,7 @@ internal sealed class GlobalHotkey : IDisposable
     {
         if (keys.Count == 0) return false;
 
-        _expected = new HashSet<uint>(keys);
+        _expected = new HashSet<uint>(keys.Select(KeyCode.Normalize));
         _down.Clear();
         _held = false;
 
@@ -224,7 +241,7 @@ internal sealed class GlobalHotkey : IDisposable
 
         if (message is NativeMethods.WmKeyDown or NativeMethods.WmSysKeyDown)
         {
-            _down.Add(vk);
+            _down.Add(KeyCode.Normalize(vk));
             if (!_held && _down.SetEquals(_expected))
             {
                 _held = true;
@@ -234,7 +251,7 @@ internal sealed class GlobalHotkey : IDisposable
         }
         else if (message is NativeMethods.WmKeyUp or NativeMethods.WmSysKeyUp)
         {
-            _down.Remove(vk);
+            _down.Remove(KeyCode.Normalize(vk));
             if (!_down.SetEquals(_expected)) _held = false;
         }
 
@@ -318,7 +335,8 @@ internal sealed class HotkeyRecorder : IDisposable
                 return (IntPtr)1;
             }
 
-            if (!_pressed.Contains(vk)) _pressed.Add(vk);
+            var pressed = KeyCode.Normalize(vk);
+            if (!_pressed.Contains(pressed)) _pressed.Add(pressed);
             RestartTimer();
             return (IntPtr)1;
         }
