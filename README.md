@@ -24,7 +24,7 @@ flowchart LR
 
 ### 服务端（手机，需 root）
 
-从 Actions 下载 `WebLight-Server-Package`，解压后：
+从 [Releases](https://github.com/Asmoday-lab/WebLight/releases) 下载 `WebLight-Server-v*.zip`，解压后：
 
 ```bash
 mkdir -p /data/weblight
@@ -56,7 +56,7 @@ location /light/ {
 
 ### 客户端（Windows）
 
-下载 `WebLight-Desktop-Client`，双击 `WebLight.exe`，托盘右键 →「设置…」填地址、录热键。需安装 [.NET 10 桌面运行时](https://dotnet.microsoft.com/download/dotnet/10.0)（framework-dependent 单文件，exe 约 1 MB）。
+下载 `WebLight-Desktop-Client-v*.zip`，双击 `WebLight.exe`，托盘右键 →「设置…」填地址、录热键。需安装 [.NET 10 桌面运行时](https://dotnet.microsoft.com/download/dotnet/10.0)（framework-dependent 单文件，exe 约 1 MB）。
 
 ## 热键
 
@@ -119,7 +119,7 @@ http://192.168.1.11
 
 ## 构建
 
-Actions（推 `main`/`master` 或手动触发）产出 `WebLight-Server-Package` 与 `WebLight-Desktop-Client`。本地：
+Actions 在推 `main`/`master` 或手动触发时产出两个 artifact；推 `v` 开头的 tag（如 `v2026.12.12`）会把两个包打成 zip 发布到 Releases。本地：
 
 ```bash
 cd server && CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -o weblight_arm main.go
