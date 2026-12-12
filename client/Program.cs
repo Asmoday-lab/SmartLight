@@ -1,7 +1,6 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Net;
-using System.Net.Http;
+using System.Net.WebSockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -53,13 +52,12 @@ internal static class Logger
     }
 }
 
-/// <summary>配置：config_v2.ini 前三行 = 修饰键 / 虚拟键 / 服务器地址，兼容旧两行格式。</summary>
+/// <summary>配置：config_v2.ini 前三行 = 修饰键 / 虚拟键 / 服务器地址（兼容旧四行格式）。</summary>
 internal sealed record AppConfig
 {
     public string BaseUrl { get; set; } = "http://192.168.1.11";
     public uint Modifiers { get; set; } = NativeMethods.ModCtrl;
     public uint VirtualKey { get; set; } = NativeMethods.VkF12;
-    public int UdpPort { get; set; } = 9999;
 
     private static string ConfigPath => Path.Combine(AppContext.BaseDirectory, "config_v2.ini");
 
@@ -79,12 +77,9 @@ internal sealed record AppConfig
                 config.VirtualKey = virtualKey;
             }
 
-            // 第三行是服务器地址；第四行是 UDP 控制端口，老配置缺失时保持默认。
+            // 第三行是服务器地址；旧版本第四行是 UDP 端口，已废弃并忽略。
             if (lines.Length >= 3 && !string.IsNullOrWhiteSpace(lines[2]))
                 config.BaseUrl = lines[2].Trim();
-            if (lines.Length >= 4 && int.TryParse(lines[3].Trim(), out var udpPort) &&
-                udpPort is > 0 and < 65536)
-                config.UdpPort = udpPort;
         }
         catch (Exception ex)
         {
@@ -98,7 +93,7 @@ internal sealed record AppConfig
         try
         {
             File.WriteAllLines(ConfigPath,
-                [Modifiers.ToString(), VirtualKey.ToString(), BaseUrl, UdpPort.ToString()]);
+                [Modifiers.ToString(), VirtualKey.ToString(), BaseUrl]);
         }
         catch (Exception ex)
         {
@@ -207,29 +202,156 @@ internal static class BulbIcon
     }
 }
 
+/// <summary>
+/// 一条 WebSocket 长连接。断线自动重连；发送用信号量串行化，
+/// 避免热键连击时并发写同一帧边界。
+/// </summary>
+internal sealed class WsChannel : IDisposable
+{
+    private readonly string _url;
+    private readonly Action<string> _onStatus;
+    private readonly Action<bool> _onConnection;
+    private readonly SemaphoreSlim _sendLock = new(1, 1);
+    private readonly CancellationTokenSource _cts = new();
+    private ClientWebSocket? _socket;
+    private volatile bool _disposed;
+
+    public WsChannel(string url, Action<string> onStatus, Action<bool> onConnection)
+    {
+        _url = url;
+        _onStatus = onStatus;
+        _onConnection = onConnection;
+    }
+
+    public void Start() => _ = RunAsync();
+
+    private async Task RunAsync()
+    {
+        while (!_cts.IsCancellationRequested)
+        {
+            // ClientWebSocket 不可复用：每次重连都创建新实例。
+            var ws = new ClientWebSocket();
+            _socket = ws;
+            var connected = false;
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                timeout.CancelAfter(TimeSpan.FromSeconds(5));
+                await ws.ConnectAsync(new Uri(_url), timeout.Token);
+                connected = true;
+                _onConnection(true);
+
+                var buffer = new byte[256];
+                var text = new StringBuilder();
+                while (!_cts.IsCancellationRequested && ws.State == WebSocketState.Open)
+                {
+                    var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), _cts.Token);
+                    if (result.MessageType == WebSocketMessageType.Close)
+                    {
+                        try
+                        {
+                            await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None);
+                        }
+                        catch
+                        {
+                            // 关闭握手失败无需处理，外层会重建连接
+                        }
+                        break;
+                    }
+                    text.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
+                    if (result.EndOfMessage)
+                    {
+                        _onStatus(text.ToString().Trim());
+                        text.Clear();
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"WebSocket 中断 {_url}: {ex.Message}");
+            }
+            finally
+            {
+                // 主动销毁时计数由 RestartChannels 统一清零，忽略迟到的断连回调
+                if (connected && !_disposed) _onConnection(false);
+                if (ReferenceEquals(_socket, ws)) _socket = null;
+                ws.Dispose();
+            }
+
+            if (_cts.IsCancellationRequested) break;
+            try
+            {
+                await Task.Delay(2000, _cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+        Logger.Info($"WebSocket 监听已停止: {_url}");
+    }
+
+    public async Task<bool> SendAsync(string payload)
+    {
+        var ws = _socket;
+        if (ws is null || ws.State != WebSocketState.Open) return false;
+
+        var bytes = Encoding.ASCII.GetBytes(payload);
+        await _sendLock.WaitAsync(_cts.Token);
+        try
+        {
+            if (ws.State != WebSocketState.Open) return false;
+            await ws.SendAsync(
+                new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, _cts.Token);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"WebSocket 发送失败: {ex.Message}");
+            return false;
+        }
+        finally
+        {
+            _sendLock.Release();
+        }
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+        _cts.Cancel();
+        _socket?.Dispose();
+        _cts.Dispose();
+        _sendLock.Dispose();
+    }
+}
+
 internal sealed class LightContext : ApplicationContext
 {
+    private const int ChannelCount = 3; // 三条独立 TCP，任一到达即可控制
+
     private readonly AppConfig _config;
-    private readonly HttpClient _http;
-    private readonly UdpClient _udp;
-    private readonly IPEndPoint _udpEndpoint;
     private readonly NotifyIcon _trayIcon;
     private readonly ContextMenuStrip _menu;
     private readonly ToolStripMenuItem _toggleItem;
     private readonly HotkeyWindow _hotkeyWindow;
-    private readonly CancellationTokenSource _sseCancellation = new();
+    private readonly List<WsChannel> _channels = new();
 
     private string _baseUrl;
+    private string _wsUrl;
     private LightState _state = LightState.Unknown;
+    private int _connectedCount;
+    private long _lastSeq;
 
     public LightContext()
     {
         _config = AppConfig.Load();
         _baseUrl = NormalizeUrl(_config.BaseUrl);
-
-        _http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
-        _udp = new UdpClient();
-        _udpEndpoint = new IPEndPoint(UdpHost(_baseUrl), _config.UdpPort);
+        _wsUrl = WebSocketUrl(_baseUrl);
 
         _menu = new ContextMenuStrip();
         _toggleItem = new ToolStripMenuItem("开启灯光", null, (_, _) => ToggleLight());
@@ -250,8 +372,8 @@ internal sealed class LightContext : ApplicationContext
         UpdateToggleText();
         SetTrayUi(LightState.Unknown);
 
-        _ = Task.Run(() => ListenSseAsync(_sseCancellation.Token));
-        Logger.Info($"客户端启动：{_baseUrl}，快捷键 {FormatHotkey(_config.Modifiers, _config.VirtualKey)}");
+        RestartChannels();
+        Logger.Info($"客户端启动：{_baseUrl} → {_wsUrl}，快捷键 {FormatHotkey(_config.Modifiers, _config.VirtualKey)}");
     }
 
     public void OnHotkeyPressed() => ToggleLight();
@@ -259,23 +381,39 @@ internal sealed class LightContext : ApplicationContext
     private static string NormalizeUrl(string url) =>
         string.IsNullOrWhiteSpace(url) ? "http://127.0.0.1" : url.Trim().TrimEnd('/');
 
-    // 从 http(s)://host[:port] 提取主机，作为 UDP 控制目标；解析失败回退 loopback。
-    private static IPAddress UdpHost(string baseUrl)
+    // http(s)://host[:port][/prefix] → ws(s)://host:port/prefix/ws
+    // BaseUrl 带 /light 前缀时自动得到 /light/ws，兼容 Nginx 反代。
+    private static string WebSocketUrl(string baseUrl)
     {
-        try
+        var uri = new Uri(baseUrl);
+        var scheme = uri.Scheme == Uri.UriSchemeHttps ? "wss" : "ws";
+        var prefix = uri.AbsolutePath.TrimEnd('/');
+        return $"{scheme}://{uri.Host}:{uri.Port}{prefix}/ws";
+    }
+
+    private void RestartChannels()
+    {
+        foreach (var channel in _channels) channel.Dispose();
+        _channels.Clear();
+        Interlocked.Exchange(ref _connectedCount, 0);
+
+        for (var i = 0; i < ChannelCount; i++)
         {
-            var host = new Uri(baseUrl).Host;
-            if (IPAddress.TryParse(host, out var ip)) return ip;
-            var resolved = Dns.GetHostAddresses(host);
-            foreach (var addr in resolved)
-                if (addr.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-                    return addr;
+            var channel = new WsChannel(
+                _wsUrl,
+                status => ApplyStatus(status),
+                up =>
+                {
+                    var count = up
+                        ? Interlocked.Increment(ref _connectedCount)
+                        : Interlocked.Decrement(ref _connectedCount);
+                    // 旧连接在重连回调里可能晚于计数清零，夹一下防止负数
+                    if (count < 0) Interlocked.Exchange(ref _connectedCount, 0);
+                    if (count <= 0) SetTrayUi(LightState.Unknown);
+                });
+            _channels.Add(channel);
+            channel.Start();
         }
-        catch (Exception ex)
-        {
-            Logger.Warn($"解析 UDP 目标主机失败：{ex.Message}");
-        }
-        return IPAddress.Loopback;
     }
 
     private bool RegisterHotkey(uint modifiers, uint virtualKey)
@@ -340,106 +478,39 @@ internal sealed class LightContext : ApplicationContext
         }
     }
 
-    private async Task ListenSseAsync(CancellationToken token)
-    {
-        while (!token.IsCancellationRequested)
-        {
-            try
-            {
-                using var request = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/sse");
-                using var response = await _http.SendAsync(
-                    request, HttpCompletionOption.ResponseHeadersRead, token);
-                response.EnsureSuccessStatusCode();
-
-                Logger.Info("SSE 已连接");
-                await using var stream = await response.Content.ReadAsStreamAsync(token);
-                using var reader = new StreamReader(stream);
-
-                while (!token.IsCancellationRequested)
-                {
-                    var line = await reader.ReadLineAsync(token);
-                    if (line is null) break; // 服务端关闭连接
-
-                    if (!line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
-                        continue; // 忽略注释、event:、id: 等字段
-
-                    ApplyStatus(line[5..].Trim());
-                }
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                SetTrayUi(LightState.Unknown);
-                Logger.Warn($"SSE 连接中断：{ex.Message}");
-            }
-
-            if (!token.IsCancellationRequested)
-            {
-                try
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(3), token);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-            }
-        }
-        Logger.Info("SSE 监听已停止");
-    }
-
-    private const int UdpBurst = 3;          // 连发次数：对抗老设备 Wi-Fi 偶发丢包
-    private const int UdpBurstGapMs = 10;    // 连发间隔
-    private long _lastSeq;                   // 毫秒时间戳基数，跨重启单调递增
-
     private async void ToggleLight()
     {
         var target = _state == LightState.On ? LightState.Off : LightState.On;
         var command = target == LightState.On ? "on" : "off";
-        SetTrayUi(target); // 乐观 UI，SSE 会回正真实状态
+        SetTrayUi(target); // 乐观 UI，服务端状态会回正
 
-        // UDP 无连接、实测 92% 的包 1-2ms 到达（TCP 建连受射频休眠拖到 400ms+）。
-        // 连发 3 个包共享同一序列号，服务端按 seq 去重只执行一次。
-        // 用毫秒时间戳做 seq：跨客户端重启仍单调递增，避免被服务端当作旧包丢弃。
-        // 同一毫秒内的多次点击用进程内计数器错开。
+        // 毫秒时间戳做 seq：跨客户端重启单调递增，避免被服务端当旧包丢弃。
         var tick = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var seq = Math.Max(tick, Interlocked.Increment(ref _lastSeq));
         _lastSeq = seq;
-        var payload = Encoding.ASCII.GetBytes($"{seq}:{command}");
-        try
+        var payload = $"{seq}:{command}";
+
+        // 三条长连接各发一次：单条 TCP 丢包要等重传，三条同时丢的概率极低。
+        // 服务端按 seq 去重，只执行一次。
+        var sent = false;
+        foreach (var channel in _channels)
         {
-            for (var i = 0; i < UdpBurst; i++)
+            try
             {
-                await _udp.SendAsync(payload, payload.Length, _udpEndpoint);
-                if (i < UdpBurst - 1) await Task.Delay(UdpBurstGapMs);
+                if (await channel.SendAsync(payload)) sent = true;
             }
-            Logger.Info($"UDP 控制已连发：{command} (seq={seq})");
-            return;
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn($"UDP 控制失败，回退 HTTP：{ex.Message}");
+            catch (Exception ex)
+            {
+                Logger.Warn($"控制指令发送失败: {ex.Message}");
+            }
         }
 
-        // 回退：UDP 不可用时走原 HTTP 通道（浏览器也走这条）。
-        try
+        if (sent)
+            Logger.Info($"WebSocket 控制已连发：{command} (seq={seq})");
+        else
         {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_sseCancellation.Token);
-            timeout.CancelAfter(TimeSpan.FromSeconds(3));
-            using var response = await _http.GetAsync($"{_baseUrl}/api/control?state={command}", timeout.Token);
-            response.EnsureSuccessStatusCode();
-            Logger.Info($"HTTP 控制已发送：{command}");
-        }
-        catch (OperationCanceledException) when (_sseCancellation.IsCancellationRequested)
-        {
-            // 正常退出
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn($"HTTP 控制请求失败：{ex.Message}");
+            Logger.Warn("所有 WebSocket 连接均不可用，指令未送达");
+            SetTrayUi(LightState.Unknown);
         }
     }
 
@@ -568,13 +639,17 @@ internal sealed class LightContext : ApplicationContext
         _config.VirtualKey = newVirtualKey;
         _config.BaseUrl = candidateUrl;
         _baseUrl = candidateUrl;
+        _wsUrl = WebSocketUrl(candidateUrl);
         _config.Save();
-        Logger.Info($"配置已更新：{_baseUrl}，快捷键 {FormatHotkey(newModifiers, newVirtualKey)}");
+        RestartChannels();
+        Logger.Info($"配置已更新：{_baseUrl} → {_wsUrl}，快捷键 {FormatHotkey(newModifiers, newVirtualKey)}");
     }
 
     private void ExitApp()
     {
-        _sseCancellation.Cancel();
+        foreach (var channel in _channels) channel.Dispose();
+        _channels.Clear();
+
         NativeMethods.UnregisterHotKey(_hotkeyWindow.Handle, NativeMethods.HotkeyId);
         _hotkeyWindow.DestroyHandle();
 
@@ -582,9 +657,6 @@ internal sealed class LightContext : ApplicationContext
         _trayIcon.Icon?.Dispose();
         _trayIcon.Dispose();
         _menu.Dispose();
-        _sseCancellation.Dispose();
-        _http.Dispose();
-        _udp.Dispose();
 
         Application.Exit();
     }

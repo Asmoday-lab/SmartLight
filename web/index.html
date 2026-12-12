@@ -143,7 +143,23 @@
     off: document.getElementById("btnOff")
   };
 
-  let source = null;
+  // 三条独立 TCP 长连接同时发同一 seq：任一到达即可控制。
+  // 单条连接丢包要等 TCP 重传，三条同时丢的概率约 0.2%。
+  const CHANNELS = 3;
+  const RETRY_MS = 2000;
+  const sockets = [];
+  let connected = 0;
+  let lastSeq = 0;
+  let pending = null;
+
+  // 兼容直连 / 与 /light/ 反代：页面在 /light/ 时连 /light/ws。
+  // 用字符串处理而非 URL API，兼容 Android 4.4 自带浏览器。
+  function wsUrl() {
+    const path = location.pathname || "/";
+    const cut = path.lastIndexOf("/");
+    return (location.protocol === "https:" ? "wss://" : "ws://") +
+      location.host + path.slice(0, cut + 1) + "ws";
+  }
 
   function updateUI(isOn) {
     buttons.on.classList.toggle("on", isOn);
@@ -151,43 +167,78 @@
     statusText.textContent = isOn ? "已开启" : "已关闭";
   }
 
-  function setConnection(connected, text) {
-    dot.classList.toggle("connected", connected);
-    statusText.textContent = text;
+  function refreshConnection() {
+    dot.classList.toggle("connected", connected > 0);
+    if (connected > 0 && pending) {
+      const state = pending;
+      pending = null;
+      broadcast(state);
+    }
   }
 
-  function connect() {
-    if (source) source.close();
-    // 相对路径：直连 / 下解析为 /sse，反代 /light/ 下解析为 /light/sse
-    source = new EventSource("sse");
+  function nextSeq() {
+    const tick = Date.now();
+    lastSeq = tick > lastSeq ? tick : lastSeq + 1;
+    return lastSeq;
+  }
 
-    source.onopen = () => setConnection(true, "在线");
+  function broadcast(state) {
+    const payload = nextSeq() + ":" + state;
+    let sent = false;
+    for (let i = 0; i < sockets.length; i++) {
+      const ws = sockets[i];
+      if (ws && ws.readyState === 1) { // WebSocket.OPEN
+        try {
+          ws.send(payload);
+          sent = true;
+        } catch (error) {
+          // 单条连接写失败不影响其余连接
+        }
+      }
+    }
+    return sent;
+  }
 
-    source.onmessage = (event) => {
+  function control(state) {
+    updateUI(state === "on"); // 乐观 UI，服务端状态会回正
+    if (!broadcast(state)) {
+      pending = state;
+      statusText.textContent = "重连中…";
+    }
+  }
+
+  function connect(index) {
+    const ws = new WebSocket(wsUrl());
+    sockets[index] = ws;
+
+    ws.onopen = () => {
+      connected++;
+      refreshConnection();
+      statusText.textContent = "在线";
+    };
+
+    ws.onmessage = (event) => {
       const state = String(event.data).trim();
       if (state === "on" || state === "off") updateUI(state === "on");
     };
 
-    // EventSource 自带指数退避重连，这里只更新 UI
-    source.onerror = () => setConnection(false, "重连中…");
-  }
+    ws.onclose = () => {
+      connected = connected > 0 ? connected - 1 : 0;
+      refreshConnection();
+      if (connected === 0) statusText.textContent = "重连中…";
+      setTimeout(() => connect(index), RETRY_MS);
+    };
 
-  async function control(state) {
-    updateUI(state === "on"); // 乐观 UI
-    try {
-      const response = await fetch(`api/control?state=${encodeURIComponent(state)}`);
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    } catch (error) {
-      console.error("发送控制指令失败", error);
-      setConnection(false, "发送失败，重连中…");
-    }
+    ws.onerror = () => {
+      try { ws.close(); } catch (error) { /* 交给 onclose 重连 */ }
+    };
   }
 
   buttons.on.addEventListener("click", () => control("on"));
   buttons.off.addEventListener("click", () => control("off"));
-  window.addEventListener("pagehide", () => source && source.close());
 
-  connect();
+  // 不主动关闭：切后台再回来复用已建立的连接，省掉一次握手。
+  for (let i = 0; i < CHANNELS; i++) connect(i);
 })();
 </script>
 </body>
