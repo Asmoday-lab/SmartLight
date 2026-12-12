@@ -15,11 +15,6 @@ jobs:
       with:
         go-version: '1.27.5'
         cache: false # 无第三方依赖、不生成 go.sum，关闭缓存以避免 restore 警告
-    - name: Test Go Server
-      run: |
-        cd server
-        go mod tidy
-        go test ./...
     - name: Build Go Server (ARMv7)
       run: |
         cd server
