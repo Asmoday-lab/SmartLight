@@ -108,7 +108,12 @@ internal static class NativeMethods
     public const uint ModAlt = 0x0001;
     public const uint ModCtrl = 0x0002;
     public const uint ModShift = 0x0004;
+    public const uint ModWin = 0x0008;
+    // 按住不放时不重复触发；只用于注册，不写进配置
+    public const uint ModNoRepeat = 0x4000;
     public const uint VkF12 = 0x7B;
+
+    public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
@@ -118,6 +123,28 @@ internal static class NativeMethods
 
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
     public static extern bool DestroyIcon(IntPtr handle);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr SetWindowsHookEx(
+        int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll")]
+    public static extern uint MapVirtualKey(uint uCode, uint uMapType);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetKeyNameText(int lParam, StringBuilder lpString, int nSize);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr GetModuleHandle(string? lpModuleName);
 }
 
 internal sealed class HotkeyWindow : NativeWindow
@@ -136,6 +163,88 @@ internal sealed class HotkeyWindow : NativeWindow
             _context.OnHotkeyPressed();
         base.WndProc(ref m);
     }
+}
+
+/// <summary>
+/// 组合键录制器。用低级键盘钩子而不是 WinForms 的 KeyDown：
+/// KeyDown 收不到 Win 键（被系统截走），也无法区分左右修饰键。
+/// 只在设置窗口打开期间安装，捕获到第一个非修饰键即卸载。
+/// </summary>
+internal sealed class HotkeyRecorder : IDisposable
+{
+    private const int WhKeyboardLl = 13;
+    private const int WmKeyDown = 0x0100;
+    private const int WmSysKeyDown = 0x0104;
+    private const int VkEscape = 0x1B;
+
+    private readonly NativeMethods.LowLevelKeyboardProc _callback;
+    private IntPtr _hook;
+
+    public HotkeyRecorder() => _callback = OnKey; // 保持委托存活，否则会被 GC 回收导致崩溃
+
+    public event Action<uint, uint>? Captured;
+    public event Action? Cancelled;
+
+    public bool Active => _hook != IntPtr.Zero;
+
+    public void Start()
+    {
+        if (_hook != IntPtr.Zero) return;
+        _hook = NativeMethods.SetWindowsHookEx(
+            WhKeyboardLl, _callback, NativeMethods.GetModuleHandle(null), 0);
+        if (_hook == IntPtr.Zero)
+            Logger.Warn("安装键盘钩子失败，无法录制快捷键");
+    }
+
+    public void Stop()
+    {
+        if (_hook == IntPtr.Zero) return;
+        NativeMethods.UnhookWindowsHookEx(_hook);
+        _hook = IntPtr.Zero;
+    }
+
+    private IntPtr OnKey(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        if (nCode >= 0 && (wParam == (IntPtr)WmKeyDown || wParam == (IntPtr)WmSysKeyDown))
+        {
+            var vk = (uint)Marshal.ReadInt32(lParam); // KBDLLHOOKSTRUCT.vkCode 位于偏移 0
+
+            if (vk == VkEscape)
+            {
+                Stop();
+                Cancelled?.Invoke();
+                return (IntPtr)1; // 吞掉，避免 Esc 关掉对话框
+            }
+
+            if (!IsModifierKey(vk))
+            {
+                var modifiers = CurrentModifiers();
+                Stop();
+                Captured?.Invoke(modifiers, vk);
+                return (IntPtr)1; // 吞掉，别让按键漏到下面的窗口
+            }
+        }
+        return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
+    }
+
+    private static bool IsModifierKey(uint vk) => vk is
+        0x10 or 0x11 or 0x12 or // Shift / Ctrl / Alt
+        0xA0 or 0xA1 or 0xA2 or 0xA3 or 0xA4 or 0xA5 or // 左右 Shift / Ctrl / Alt
+        0x5B or 0x5C; // 左右 Win
+
+    private static uint CurrentModifiers()
+    {
+        var modifiers = 0u;
+        if (Down(0x11)) modifiers |= NativeMethods.ModCtrl;
+        if (Down(0x12)) modifiers |= NativeMethods.ModAlt;
+        if (Down(0x10)) modifiers |= NativeMethods.ModShift;
+        if (Down(0x5B) || Down(0x5C)) modifiers |= NativeMethods.ModWin;
+        return modifiers;
+    }
+
+    private static bool Down(int vk) => (NativeMethods.GetAsyncKeyState(vk) & 0x8000) != 0;
+
+    public void Dispose() => Stop();
 }
 
 internal static class BulbIcon
@@ -347,6 +456,11 @@ internal sealed class LightContext : ApplicationContext
     private int _connectedCount;
     private long _lastSeq;
 
+    // 实际注册成功的组合键：配置里的组合被别的程序占用时，这里记的是仍在生效的那个
+    private uint _activeModifiers;
+    private uint _activeVirtualKey;
+    private bool _hotkeyRegistered;
+
     public LightContext()
     {
         _config = AppConfig.Load();
@@ -368,7 +482,9 @@ internal sealed class LightContext : ApplicationContext
         _trayIcon.MouseDoubleClick += (_, _) => ToggleLight();
 
         _hotkeyWindow = new HotkeyWindow(this);
-        RegisterHotkey(_config.Modifiers, _config.VirtualKey);
+        _activeModifiers = _config.Modifiers;
+        _activeVirtualKey = _config.VirtualKey;
+        TryRegisterHotkey(_activeModifiers, _activeVirtualKey);
         UpdateToggleText();
         SetTrayUi(LightState.Unknown);
 
@@ -416,13 +532,30 @@ internal sealed class LightContext : ApplicationContext
         }
     }
 
-    private bool RegisterHotkey(uint modifiers, uint virtualKey)
+    /// <summary>
+    /// 注册组合键。失败时把旧组合抢回来——否则会先注销旧的、
+    /// 新组合又被占用，热键彻底失效直到重启。
+    /// </summary>
+    private bool TryRegisterHotkey(uint modifiers, uint virtualKey)
     {
         NativeMethods.UnregisterHotKey(_hotkeyWindow.Handle, NativeMethods.HotkeyId);
-        if (NativeMethods.RegisterHotKey(_hotkeyWindow.Handle, NativeMethods.HotkeyId, modifiers, virtualKey))
-            return true;
 
-        Logger.Warn($"注册快捷键失败：{FormatHotkey(modifiers, virtualKey)}");
+        if (NativeMethods.RegisterHotKey(_hotkeyWindow.Handle, NativeMethods.HotkeyId,
+                modifiers | NativeMethods.ModNoRepeat, virtualKey))
+        {
+            _activeModifiers = modifiers;
+            _activeVirtualKey = virtualKey;
+            _hotkeyRegistered = true;
+            return true;
+        }
+
+        _hotkeyRegistered = false;
+        if (_activeVirtualKey != 0)
+        {
+            _hotkeyRegistered = NativeMethods.RegisterHotKey(_hotkeyWindow.Handle,
+                NativeMethods.HotkeyId, _activeModifiers | NativeMethods.ModNoRepeat, _activeVirtualKey);
+        }
+        Logger.Warn($"注册快捷键失败：{FormatHotkey(modifiers, virtualKey)}（可能已被其他程序占用）");
         return false;
     }
 
@@ -432,12 +565,38 @@ internal sealed class LightContext : ApplicationContext
         if ((modifiers & NativeMethods.ModCtrl) != 0) parts.Add("Ctrl");
         if ((modifiers & NativeMethods.ModAlt) != 0) parts.Add("Alt");
         if ((modifiers & NativeMethods.ModShift) != 0) parts.Add("Shift");
-        parts.Add(((Keys)virtualKey).ToString());
+        if ((modifiers & NativeMethods.ModWin) != 0) parts.Add("Win");
+        parts.Add(KeyName(virtualKey));
         return string.Join('+', parts);
     }
 
-    private static bool IsModifier(Keys key) =>
-        key is Keys.ControlKey or Keys.Menu or Keys.ShiftKey;
+    // (Keys)vk.ToString() 会把数字键显示成 "D1"、符号键显示成 "OemTilde"，
+    // 这里按系统本地化名称取，取不到再回退。
+    private static string KeyName(uint virtualKey)
+    {
+        if (virtualKey == 0) return "无";
+
+        var scan = NativeMethods.MapVirtualKey(virtualKey, 0);
+        if (scan == 0) return ((Keys)virtualKey).ToString();
+
+        var lParam = (int)(scan << 16);
+        if (IsExtendedKey(virtualKey)) lParam |= 1 << 24;
+
+        var buffer = new StringBuilder(32);
+        return NativeMethods.GetKeyNameText(lParam, buffer, buffer.Capacity) > 0
+            ? buffer.ToString()
+            : ((Keys)virtualKey).ToString();
+    }
+
+    private static bool IsExtendedKey(uint virtualKey) => virtualKey switch
+    {
+        0x21 or 0x22 or 0x23 or 0x24 or 0x25 or 0x26 or 0x27 or 0x28 => true, // PgUp PgDn End Home 方向键
+        0x2D or 0x2E => true, // Insert Delete
+        0x6F or 0x90 => true, // 小键盘 / NumLock
+        0x5B or 0x5C or 0x5D => true, // Win 键与应用键
+        0xA3 or 0xA5 => true, // 右 Ctrl 与右 Alt
+        _ => false
+    };
 
     private void UpdateToggleText() =>
         _toggleItem.Text = _state == LightState.On ? "关闭灯光" : "开启灯光";
@@ -523,8 +682,7 @@ internal sealed class LightContext : ApplicationContext
             StartPosition = FormStartPosition.CenterScreen,
             FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false,
-            MinimizeBox = false,
-            KeyPreview = true
+            MinimizeBox = false
         };
 
         var urlLabel = new Label
@@ -570,44 +728,28 @@ internal sealed class LightContext : ApplicationContext
 
         var newModifiers = _config.Modifiers;
         var newVirtualKey = _config.VirtualKey;
-        var recording = false;
+        using var recorder = new HotkeyRecorder();
 
         keyButton.Click += (_, _) =>
         {
-            recording = true;
+            if (recorder.Active) return;
             keyButton.Text = "请按下组合键…（Esc 取消）";
+            keyLabel.Text = "快捷键：录制中…";
+            recorder.Start();
         };
 
-        form.KeyDown += (_, e) =>
+        recorder.Captured += (modifiers, virtualKey) =>
         {
-            if (recording)
-            {
-                e.SuppressKeyPress = true;
-                if (e.KeyCode == Keys.Escape)
-                {
-                    recording = false;
-                    keyButton.Text = "点击后按下新组合键";
-                    keyLabel.Text = $"快捷键：{FormatHotkey(newModifiers, newVirtualKey)}";
-                    return;
-                }
-                if (IsModifier(e.KeyCode)) return;
+            newModifiers = modifiers;
+            newVirtualKey = virtualKey;
+            keyButton.Text = "点击后按下新组合键";
+            keyLabel.Text = $"快捷键：{FormatHotkey(modifiers, virtualKey)}";
+        };
 
-                newModifiers = 0;
-                if (e.Control) newModifiers |= NativeMethods.ModCtrl;
-                if (e.Alt) newModifiers |= NativeMethods.ModAlt;
-                if (e.Shift) newModifiers |= NativeMethods.ModShift;
-                newVirtualKey = (uint)e.KeyCode;
-                recording = false;
-                keyButton.Text = "点击后按下新组合键";
-                keyLabel.Text = $"快捷键：{FormatHotkey(newModifiers, newVirtualKey)}";
-                return;
-            }
-
-            if (e.KeyCode == Keys.Escape)
-            {
-                form.DialogResult = DialogResult.Cancel;
-                form.Close();
-            }
+        recorder.Cancelled += () =>
+        {
+            keyButton.Text = "点击后按下新组合键";
+            keyLabel.Text = $"快捷键：{FormatHotkey(newModifiers, newVirtualKey)}";
         };
 
         form.Controls.AddRange([urlLabel, urlBox, keyLabel, keyButton, saveButton, cancelButton]);
@@ -627,8 +769,8 @@ internal sealed class LightContext : ApplicationContext
             return;
         }
 
-        if ((newModifiers != _config.Modifiers || newVirtualKey != _config.VirtualKey) &&
-            !RegisterHotkey(newModifiers, newVirtualKey))
+        if ((newModifiers != _activeModifiers || newVirtualKey != _activeVirtualKey) &&
+            !TryRegisterHotkey(newModifiers, newVirtualKey))
         {
             MessageBox.Show("新快捷键被占用，已保留原快捷键。",
                 "警告", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -643,6 +785,12 @@ internal sealed class LightContext : ApplicationContext
         _config.Save();
         RestartChannels();
         Logger.Info($"配置已更新：{_baseUrl} → {_wsUrl}，快捷键 {FormatHotkey(newModifiers, newVirtualKey)}");
+
+        if (!_hotkeyRegistered)
+        {
+            MessageBox.Show($"快捷键 {FormatHotkey(newModifiers, newVirtualKey)} 注册失败，可能被其他程序占用，请换一个组合键。",
+                "快捷键未生效", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
     }
 
     private void ExitApp()

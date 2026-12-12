@@ -57,7 +57,7 @@ server {
     location /light/ {
         proxy_pass http://192.168.1.11:80/;   # 末尾 / 不能少，去掉 /light 前缀
         proxy_http_version 1.1;
-        proxy_set_header Host $host;           # 同源校验依赖此头
+        proxy_set_header Host $http_host;     # 同源校验依赖此头，不能用 $host（会丢端口）
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
         proxy_read_timeout 3600s;
@@ -71,6 +71,8 @@ server {
 ## 部署客户端
 
 解压 Desktop 包，双击 `WebLight.exe`。右键托盘图标 →「设置…」可改服务器地址与热键（默认 `Ctrl+F12`），配置存于同目录 `config_v2.ini`（三行：修饰键 / 虚拟键 / 服务器地址，兼容旧四行格式）。
+
+热键支持任意组合：`Ctrl`、`Alt`、`Shift`、`Win` 任选若干 + 任意一个键，也可不带修饰键。点「点击后按下新组合键」后直接按一次想要的手势即可（`Esc` 取消）；录制用低级键盘钩子，所以 Win 组合也能捕获。若组合已被系统或别的程序占用，注册会失败并保留原热键。
 
 服务器地址可带路径前缀，例如 `http://域名/light`，客户端会自动推导 WebSocket 地址为 `ws://域名:80/light/ws`。
 
